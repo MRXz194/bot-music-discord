@@ -396,8 +396,25 @@ async def resolve_stream_info(
 
 
 # ─────────────────────────────────────────────────────────────
-#  FFMPEG AUDIO SOURCE BUILDER
+#  FFMPEG AUDIO SOURCE BUILDER & FILTERS
 # ─────────────────────────────────────────────────────────────
+
+AUDIO_FILTERS: dict[str, Optional[str]] = {
+    "off":       None,
+    "bassboost": "bass=g=8,dynaudnorm",
+    "nightcore": "asetrate=48000*1.2,aresample=48000",
+    "slowed":    "asetrate=48000*0.85,aresample=48000,aecho=0.8:0.88:60:0.4",
+    "8d":        "apulsator=hz=0.125",
+}
+
+AUDIO_FILTER_LABELS: dict[str, str] = {
+    "off":       "🎛️ Mặc định",
+    "bassboost": "🔊 Bassboost",
+    "nightcore": "⚡ Nightcore",
+    "slowed":    "🌊 Slowed + Reverb",
+    "8d":        "🎧 8D Surround",
+}
+
 
 def create_audio_source(
     stream_url: str,
@@ -405,19 +422,25 @@ def create_audio_source(
     volume: float,
     http_headers: Optional[dict] = None,
     ffmpeg_exe: Optional[str] = None,
+    seek_seconds: int = 0,
+    audio_filter: str = "off",
 ) -> discord.PCMVolumeTransformer:
-    """Tạo discord.PCMVolumeTransformer chuẩn cho từng nguồn (local / gdrive / network)."""
+    """Tạo discord.PCMVolumeTransformer chuẩn cho từng nguồn (local / gdrive / network) kèm seek & filter."""
     exe = ffmpeg_exe or FFMPEG_EXE
     ffmpeg_kwargs: dict = {}
     if exe and exe != "ffmpeg":
         ffmpeg_kwargs["executable"] = exe
 
+    seek_flag = f"-ss {max(0, int(seek_seconds))} " if seek_seconds and seek_seconds > 0 else ""
+    af_expr = AUDIO_FILTERS.get(audio_filter)
+    options_str = f'-vn -sn -dn -af "{af_expr}"' if af_expr else "-vn -sn -dn"
+
     if source == "local" or (stream_url and stream_url.startswith("local://")):
         local_path = dh.resolve_local_url(stream_url) if stream_url.startswith("local://") else stream_url
         if not os.path.isfile(local_path):
             raise FileNotFoundError(f"File local không tồn tại: {local_path}")
-        ffmpeg_kwargs["before_options"] = "-nostdin -thread_queue_size 4096"
-        ffmpeg_kwargs["options"] = "-vn -sn -dn"
+        ffmpeg_kwargs["before_options"] = f"{seek_flag}-nostdin -thread_queue_size 4096"
+        ffmpeg_kwargs["options"] = options_str
         return discord.PCMVolumeTransformer(
             discord.FFmpegPCMAudio(local_path, **ffmpeg_kwargs),
             volume=volume,
@@ -426,11 +449,11 @@ def create_audio_source(
     if source == "gdrive" or dh.is_drive_link(stream_url):
         ua = dh._BROWSER_UA
         ffmpeg_kwargs["before_options"] = (
-            f'-headers "User-Agent: {ua}\r\n" '
+            f'{seek_flag}-headers "User-Agent: {ua}\r\n" '
             "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
             "-reconnect_on_network_error 1 -nostdin -probesize 10M -thread_queue_size 4096"
         )
-        ffmpeg_kwargs["options"] = "-vn -sn -dn"
+        ffmpeg_kwargs["options"] = options_str
         return discord.PCMVolumeTransformer(
             discord.FFmpegPCMAudio(stream_url, **ffmpeg_kwargs),
             volume=volume,
@@ -446,13 +469,15 @@ def create_audio_source(
         "-probesize 10M",
         "-thread_queue_size 4096",
     ]
+    if seek_flag:
+        before_parts.insert(0, seek_flag.strip())
     if http_headers and http_headers.get("User-Agent"):
         safe_ua = str(http_headers["User-Agent"]).replace('"', "").replace("\r", "").replace("\n", "")
         if safe_ua:
             before_parts.insert(0, f'-headers "User-Agent: {safe_ua}\r\n"')
 
     ffmpeg_kwargs["before_options"] = " ".join(before_parts)
-    ffmpeg_kwargs["options"] = "-vn -sn -dn"
+    ffmpeg_kwargs["options"] = options_str
     return discord.PCMVolumeTransformer(
         discord.FFmpegPCMAudio(stream_url, **ffmpeg_kwargs),
         volume=volume,

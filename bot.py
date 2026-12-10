@@ -62,6 +62,7 @@ def gs(guild: discord.Guild) -> GuildPlayer:
             guild=guild,
             loop_provider=lambda: bot.loop,
             view_factory=lambda st: PlayerView.from_state(st),
+            idle_view_factory=lambda st: Idle247View(),
         )
     return _states[guild.id]
 
@@ -139,6 +140,9 @@ async def ensure_voice(guild: discord.Guild, member: discord.Member) -> discord.
     state = gs(guild)
     async with state.voice_lock:
         state._cancel_disconnect_grace()
+        state._cancel_idle_leave()
+        state.manual_leave = False
+        state.last_voice_channel_id = target.id
         vc = guild.voice_client
         if vc:
             if vc.is_connected():
@@ -194,6 +198,7 @@ class PlayerView(discord.ui.View):
         view = cls()
         # Cập nhật trạng thái nút dựa theo state của riêng guild này (không mutate instance dùng chung)
         view.btn_prev.disabled = (len(state.played_history) == 0)
+        view.btn_shuffle.disabled = (len(state.queue) == 0)
 
         if state.paused():
             view.btn_pause.label = "▶"
@@ -211,6 +216,18 @@ class PlayerView(discord.ui.View):
         else:
             view.btn_loop.label = "🔁"
             view.btn_loop.style = discord.ButtonStyle.secondary
+
+        if state.always_24_7:
+            view.btn_247.label = "🟢 24/7"
+            view.btn_247.style = discord.ButtonStyle.success
+        else:
+            view.btn_247.label = "⚪ 24/7"
+            view.btn_247.style = discord.ButtonStyle.secondary
+
+        if state.audio_filter and state.audio_filter != "off":
+            view.btn_filter.style = discord.ButtonStyle.primary
+        else:
+            view.btn_filter.style = discord.ButtonStyle.secondary
         return view
 
     async def _refresh_interaction_message(self, interaction: discord.Interaction, state: GuildPlayer) -> None:
@@ -268,9 +285,10 @@ class PlayerView(discord.ui.View):
         state = gs(interaction.guild)
         await interaction.response.edit_message(view=None)
         await state.stop_and_reset()
+        note = " (Bot vẫn giữ kênh 24/7)" if state.always_24_7 else ""
         await interaction.followup.send(
-            embed=discord.Embed(description="⏹️ Đã dừng và xóa queue.", color=0xFF6B6B),
-            delete_after=5,
+            embed=discord.Embed(description=f"⏹️ Đã dừng và xóa queue.{note}", color=0xFF6B6B),
+            delete_after=6,
         )
 
     @discord.ui.button(label="🔀", style=discord.ButtonStyle.secondary, custom_id="v4_shuffle", row=0)
@@ -364,6 +382,294 @@ class PlayerView(discord.ui.View):
             ephemeral=True,
         )
 
+    @discord.ui.button(label="🔄 Phát lại", style=discord.ButtonStyle.secondary, custom_id="v4_replay", row=2)
+    async def btn_replay(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _require_same_voice_inter(interaction):
+            return
+        state = gs(interaction.guild)
+        if not state.current and not state.played_history:
+            return await interaction.response.send_message(
+                embed=discord.Embed(description="❌ Không có bài nào để phát lại.", color=0xFF6B6B),
+                ephemeral=True,
+            )
+        await interaction.response.defer()
+        await state.replay(interaction.channel)
+
+    @discord.ui.button(label="🟢 24/7", style=discord.ButtonStyle.success, custom_id="v4_247", row=2)
+    async def btn_247(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _require_same_voice_inter(interaction):
+            return
+        state = gs(interaction.guild)
+        enabled = state.toggle_247()
+        await self._refresh_interaction_message(interaction, state)
+        desc = (
+            "🟢 Chế độ **24/7: BẬT** — Bot sẽ luôn túc trực trong kênh voice ngay cả khi hết nhạc hoặc trống người."
+            if enabled
+            else "⚪ Chế độ **24/7: TẮT** — Bot sẽ tự rời kênh sau 60s nếu phòng không còn ai."
+        )
+        await interaction.followup.send(
+            embed=discord.Embed(description=desc, color=0x1DB954 if enabled else 0xFFA500),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="🎧 Filter", style=discord.ButtonStyle.secondary, custom_id="v4_filter", row=2)
+    async def btn_filter(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _require_same_voice_inter(interaction):
+            return
+        state = gs(interaction.guild)
+        view = FilterSelectView(state)
+        await interaction.response.send_message(
+            embed=discord.Embed(
+                title="🎧 Bộ lọc âm thanh (Audio Filter)",
+                description=f"Đang chọn: **{audio_source.AUDIO_FILTER_LABELS.get(state.audio_filter, 'Mặc định')}**",
+                color=0x5865F2,
+            ),
+            view=view,
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="🔄 Tiến độ", style=discord.ButtonStyle.secondary, custom_id="v4_refresh", row=2)
+    async def btn_refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = gs(interaction.guild)
+        await self._refresh_interaction_message(interaction, state)
+
+    @discord.ui.button(label="❓ Lệnh", style=discord.ButtonStyle.secondary, custom_id="v4_help", row=2)
+    async def btn_help(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = HelpView()
+        await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
+
+
+# ─────────────────────────────────────────────────────────────
+#  EXTRA INTERACTIVE UI VIEWS (Filters, 24/7 Idle, Modal, Help)
+# ─────────────────────────────────────────────────────────────
+
+class FilterDropdown(discord.ui.Select):
+    def __init__(self, state: GuildPlayer):
+        self.state = state
+        options = [
+            discord.SelectOption(
+                label=label,
+                value=key,
+                default=(state.audio_filter == key),
+            )
+            for key, label in audio_source.AUDIO_FILTER_LABELS.items()
+        ]
+        super().__init__(placeholder="Chọn hiệu ứng âm thanh…", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await _require_same_voice_inter(interaction):
+            return
+        chosen = self.values[0]
+        await interaction.response.defer(ephemeral=True)
+        await self.state.set_filter(chosen, interaction.channel)
+        await self.state.sync_now_playing_msg()
+        label = audio_source.AUDIO_FILTER_LABELS.get(chosen, chosen)
+        await interaction.followup.send(
+            embed=discord.Embed(description=f"🎧 Đã chuyển bộ lọc sang: **{label}**", color=0x1DB954),
+            ephemeral=True,
+        )
+
+
+class FilterSelectView(discord.ui.View):
+    def __init__(self, state: GuildPlayer):
+        super().__init__(timeout=60)
+        self.add_item(FilterDropdown(state))
+
+
+class Idle247View(discord.ui.View):
+    """Bảng thao tác nhanh khi hết nhạc (chế độ 24/7 mặc định)."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="📂 Playlist của tôi", style=discord.ButtonStyle.primary, custom_id="v4_idle_pl")
+    async def btn_my_pl(self, interaction: discord.Interaction, button: discord.ui.Button):
+        playlists = await asyncio.to_thread(pm.list_playlists, interaction.user.id)
+        if not playlists:
+            return await interaction.response.send_message(
+                embed=discord.Embed(
+                    description=f"📭 Bạn chưa có playlist nào. Dùng `{PREFIX}pl create <tên>` hoặc bấm nút **Tạo Playlist**!",
+                    color=0xAAAAAA,
+                ),
+                view=PlaylistEmptyCreateView(),
+                ephemeral=True,
+            )
+        e = discord.Embed(title=f"📂 Playlist của {interaction.user.display_name}", color=0x5865F2)
+        for pl in playlists[:10]:
+            e.add_field(name=f"📂 {pl['name']}", value=f"🎵 {pl['track_count']} bài", inline=True)
+        await interaction.response.send_message(
+            embed=e,
+            view=PlaylistListView(playlists, interaction.user.id, interaction.user),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="❤️ Phát Favorites", style=discord.ButtonStyle.success, custom_id="v4_idle_fav")
+    async def btn_play_fav(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            pl_data = await asyncio.to_thread(pm.get_playlist, interaction.user.id, "favorites")
+        except pm.PlaylistError:
+            return await interaction.response.send_message(
+                embed=discord.Embed(
+                    description="❤️ Bạn chưa có bài nào trong `favorites`. Hãy bấm nút **❤️ Lưu** khi đang nghe nhạc!",
+                    color=0xFFA500,
+                ),
+                ephemeral=True,
+            )
+        await interaction.response.defer()
+        await _load_playlist_to_queue(interaction, pl_data, shuffle=True)
+
+    @discord.ui.button(label="👋 Rời kênh", style=discord.ButtonStyle.danger, custom_id="v4_idle_leave")
+    async def btn_leave(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _require_same_voice_inter(interaction):
+            return
+        state = gs(interaction.guild)
+        vc = interaction.guild.voice_client or state.voice
+        if vc and vc.is_connected():
+            state.manual_leave = True
+            state._cancel_idle_leave()
+            await state.stop_and_reset()
+            await vc.disconnect(force=True)
+            state.voice = None
+            await interaction.response.edit_message(
+                embed=discord.Embed(description="👋 Bot đã rời kênh voice.", color=0xFF6B6B),
+                view=None,
+            )
+        else:
+            await interaction.response.defer()
+
+
+class CreatePlaylistModal(discord.ui.Modal, title="📂 Tạo Playlist Mới"):
+    pl_name = discord.ui.TextInput(
+        label="Tên playlist (tối đa 50 ký tự)",
+        placeholder="VD: chill_lofi, nhac_tre, gaming...",
+        max_length=pm.MAX_PLAYLIST_NAME_LEN,
+        required=True,
+    )
+    pl_desc = discord.ui.TextInput(
+        label="Mô tả (không bắt buộc)",
+        placeholder="Mô tả ngắn về playlist của bạn...",
+        style=discord.TextStyle.short,
+        max_length=pm.MAX_DESCRIPTION_LEN,
+        required=False,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        name = str(self.pl_name.value).strip()
+        desc = str(self.pl_desc.value or "").strip()
+        try:
+            data = await asyncio.to_thread(pm.create_playlist, interaction.user.id, str(interaction.user), name, desc)
+            e = discord.Embed(
+                title="✅ Tạo playlist thành công!",
+                description=f"📂 **{data['name']}**\nThêm bài bằng `{PREFIX}pl add {data['name']} <tên/URL>`",
+                color=0x1DB954,
+            )
+            await interaction.response.send_message(embed=e, ephemeral=True)
+        except pm.PlaylistError as err:
+            await interaction.response.send_message(
+                embed=discord.Embed(description=str(err), color=0xFF6B6B),
+                ephemeral=True,
+            )
+
+
+class PlaylistEmptyCreateView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=120)
+
+    @discord.ui.button(label="➕ Tạo Playlist mới", style=discord.ButtonStyle.success)
+    async def btn_create(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(CreatePlaylistModal())
+
+
+class HelpView(discord.ui.View):
+    """Bảng hướng dẫn tương tác chia theo danh mục."""
+
+    def __init__(self, category: str = "play"):
+        super().__init__(timeout=180)
+        self.category = category
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.tab_play.style     = discord.ButtonStyle.primary if self.category == "play" else discord.ButtonStyle.secondary
+        self.tab_queue.style    = discord.ButtonStyle.primary if self.category == "queue" else discord.ButtonStyle.secondary
+        self.tab_playlist.style = discord.ButtonStyle.primary if self.category == "playlist" else discord.ButtonStyle.secondary
+        self.tab_247.style      = discord.ButtonStyle.success if self.category == "247" else discord.ButtonStyle.secondary
+
+    def build_embed(self) -> discord.Embed:
+        p = PREFIX if PREFIX else ""
+        if self.category == "queue":
+            e = discord.Embed(title="📋 Hướng dẫn — Queue & Âm thanh", color=0x1DB954)
+            e.description = (
+                f"`{p}queue [trang]` / `{p}q` — Xem danh sách chờ\n"
+                f"`{p}shuffle` / `{p}sh` — Xáo trộn thứ tự queue\n"
+                f"`{p}loop` / `{p}l` — Đổi chế độ lặp: OFF → Playlist → Single\n"
+                f"`{p}move <từ> <tới>` — Di chuyển vị trí bài\n"
+                f"`{p}remove <số>` / `{p}rm 3-10` — Xóa bài khỏi queue\n"
+                f"`{p}clear` — Xóa sạch hàng chờ\n"
+                f"`{p}seek <mm:ss>` / `{p}tua 90` — Tua tới vị trí bất kỳ\n"
+                f"`{p}filter [off|bassboost|nightcore|slowed|8d]` — Hiệu ứng âm thanh\n"
+                f"`{p}volume <0-100>` — Chỉnh âm lượng"
+            )
+        elif self.category == "playlist":
+            e = discord.Embed(title="📂 Hướng dẫn — Playlist Cá Nhân", color=0x5865F2)
+            e.description = (
+                f"`{p}pl create <tên> [mô tả]` — Tạo playlist mới\n"
+                f"`{p}pl add <tên> <URL/tên bài/GDrive>` — Thêm nhạc (hỗ trợ đính kèm nhiều file)\n"
+                f"`{p}pl addcurrent <tên>` — Lưu bài đang phát (hoặc bấm nút ❤️ Lưu)\n"
+                f"`{p}pl load <tên> [@user]` — Phát playlist\n"
+                f"`{p}pl shuffle <tên> [@user]` — Xáo trộn rồi phát\n"
+                f"`{p}pl list [@user]` / `{p}pl view <tên>` — Xem danh sách & chi tiết\n"
+                f"`{p}pl clone <@user> <tên>` — Sao chép playlist người khác\n"
+                f"`{p}savequeue <tên>` — Lưu toàn bộ queue hiện tại thành playlist"
+            )
+        elif self.category == "247":
+            e = discord.Embed(title="🟢 Hướng dẫn — Chế độ 24/7 & Hệ thống", color=0x1DB954)
+            e.description = (
+                "**Bot mặc định bật chế độ 24/7 ở mọi server:**\n"
+                "• Không tự thoát kênh voice khi hết nhạc hay khi phòng tạm vắng.\n"
+                "• Tự động thử vào lại kênh nếu Discord rớt kết nối tạm thời.\n\n"
+                f"`{p}247` — Bật / Tắt chế độ 24/7 cho server hiện tại\n"
+                f"`{p}join` — Kéo bot vào kênh voice của bạn\n"
+                f"`{p}leave` / `{p}dc` — Cho bot rời kênh chủ động\n"
+                f"`{p}status` / `{p}ping` — Xem ping, uptime & số server đang chạy"
+            )
+        else:
+            e = discord.Embed(title="▶️ Hướng dẫn — Phát Nhạc", color=0x1DB954)
+            e.description = (
+                f"`{p}play <tên/URL/GDrive>` (hoặc đính kèm file) — Phát nhạc\n"
+                f"`{p}search <tên>` — Tìm 5 kết quả & chọn bằng menu\n"
+                f"`{p}playnext <tên/URL>` — Chèn vào đầu hàng chờ\n"
+                f"`{p}skip` / `{p}s` — Qua bài | `{p}back` — Quay lại bài trước\n"
+                f"`{p}replay` — Phát lại từ đầu | `{p}skipto <số>` — Nhảy tới bài\n"
+                f"`{p}pause` / `{p}resume` — Tạm dừng / Tiếp tục\n"
+                f"`{p}stop` — Dừng nhạc & xóa queue | `{p}np` — Xem thẻ đang phát"
+            )
+        e.set_footer(text="Music Bot v4.0 • 🟢 24/7 Mặc định | Multi-Server Ready")
+        return e
+
+    @discord.ui.button(label="▶️ Phát nhạc", style=discord.ButtonStyle.primary)
+    async def tab_play(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.category = "play"
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="📋 Queue & Âm thanh", style=discord.ButtonStyle.secondary)
+    async def tab_queue(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.category = "queue"
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="📂 Playlist", style=discord.ButtonStyle.secondary)
+    async def tab_playlist(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.category = "playlist"
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🟢 24/7", style=discord.ButtonStyle.secondary)
+    async def tab_247(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.category = "247"
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
 
 # ─────────────────────────────────────────────────────────────
 #  QUEUE VIEW (Phân trang + Làm mới + Shuffle)
@@ -426,41 +732,61 @@ class QueueView(discord.ui.View):
         e.set_footer(
             text=f"Trang {self.page}/{self._total_pages()}  |  "
                  f"Loop: {state.loop_label()}  |  "
-                 f"🔊 Vol: {int(state.volume * 100)}%  |  "
+                 f"🔊 {int(state.volume * 100)}%  |  "
+                 f"{'🟢 24/7' if state.always_24_7 else '⚪ 24/7 OFF'}  |  "
                  f"⏱ Tổng: {pm.format_duration(total)}"
         )
         return e
 
-    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary, row=0)
     async def btn_prev(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.page > 1:
             self.page -= 1
         self._update_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="📄 1/1", style=discord.ButtonStyle.secondary, disabled=True)
+    @discord.ui.button(label="📄 1/1", style=discord.ButtonStyle.secondary, disabled=True, row=0)
     async def btn_page(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
 
-    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary, row=0)
     async def btn_next(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.page < self._total_pages():
             self.page += 1
         self._update_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="🔄", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="🔄", style=discord.ButtonStyle.secondary, row=0)
     async def btn_refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
         self._update_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="🔀", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="🔀", style=discord.ButtonStyle.primary, row=0)
     async def btn_shuffle(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await _require_same_voice_inter(interaction):
             return
         self.state.shuffle()
         self._update_buttons()
+        await self.state.sync_now_playing_msg()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🧹 Xóa Queue", style=discord.ButtonStyle.danger, row=1)
+    async def btn_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _require_same_voice_inter(interaction):
+            return
+        if not self.state.queue:
+            return await interaction.response.send_message(
+                embed=discord.Embed(description="📭 Queue đã trống rồi.", color=0xAAAAAA),
+                ephemeral=True,
+            )
+        count = self.state.clear_queue()
+        self._update_buttons()
+        await self.state.sync_now_playing_msg()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.followup.send(
+            embed=discord.Embed(description=f"🗑️ Đã xóa **{count} bài** khỏi queue.", color=0xFF6B6B),
+            ephemeral=True,
+        )
 
 
 # ─────────────────────────────────────────────────────────────
@@ -635,7 +961,12 @@ class PlaylistListDropdown(discord.ui.Select):
 class PlaylistListView(discord.ui.View):
     def __init__(self, playlists: list[dict], target_user_id: int, author: discord.Member):
         super().__init__(timeout=180)
+        self.author = author
         self.add_item(PlaylistListDropdown(playlists, target_user_id, author))
+
+    @discord.ui.button(label="➕ Tạo Playlist mới", style=discord.ButtonStyle.success, row=1)
+    async def btn_create_pl(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(CreatePlaylistModal())
 
 
 # ─────────────────────────────────────────────────────────────
@@ -701,7 +1032,40 @@ class SearchDropdown(discord.ui.Select):
 class SearchViewUI(discord.ui.View):
     def __init__(self, entries: list[dict], author: discord.Member):
         super().__init__(timeout=60)
+        self.entries = entries
+        self.author = author
         self.add_item(SearchDropdown(entries, author))
+
+    @discord.ui.button(label="➕ Thêm tất cả (5 bài)", style=discord.ButtonStyle.success, row=1)
+    async def btn_add_all(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user != self.author:
+            return await interaction.response.send_message(
+                "❌ Bạn không phải người tìm kiếm!", ephemeral=True
+            )
+        await interaction.response.defer()
+        try:
+            await ensure_voice(interaction.guild, interaction.user)
+        except commands.CommandError as err:
+            return await interaction.followup.send(
+                embed=discord.Embed(description=str(err), color=0xFF6B6B), ephemeral=True
+            )
+        state = gs(interaction.guild)
+        songs = [Song(e, self.author) for e in self.entries[:5]]
+        added, _ = state.enqueue(songs)
+        e = discord.Embed(description=f"✅ Đã thêm **{added} bài** vào queue!", color=0x1DB954)
+        e.add_field(name="📋 Queue", value=f"{len(state.queue)} bài")
+        await interaction.message.edit(content=None, embed=e, view=None)
+        if not state.playing() and not state.paused():
+            await state.advance(interaction.channel)
+
+    @discord.ui.button(label="✖ Đóng", style=discord.ButtonStyle.secondary, row=1)
+    async def btn_close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user != self.author:
+            return await interaction.response.send_message("❌ Không phải bạn.", ephemeral=True)
+        await interaction.response.edit_message(
+            embed=discord.Embed(description="✅ Đã đóng tìm kiếm.", color=0xAAAAAA),
+            view=None,
+        )
 
 
 # ─────────────────────────────────────────────────────────────
@@ -945,7 +1309,7 @@ async def cmd_skip(ctx):
     state = gs(ctx.guild)
     if not state.skip():
         return await ctx.send(embed=discord.Embed(description="❌ Không có bài nào đang phát.", color=0xFF6B6B))
-    await ctx.send(embed=discord.Embed(description="⏭️ Đã skip.", color=0x1DB954))
+    await ctx.send(embed=discord.Embed(description="⏭️ Đã skip.", color=0x1DB954), delete_after=8)
 
 
 @bot.command(name="back", aliases=["prev", "previous"])
@@ -960,7 +1324,7 @@ async def cmd_back(ctx):
         return await ctx.send(embed=discord.Embed(description="❌ Chưa có bài trước đó trong lịch sử.", color=0xFF6B6B))
     song = await state.back(ctx.channel)
     if song:
-        await ctx.send(embed=discord.Embed(description=f"⏮️ Quay lại: **{song.title[:60]}**", color=0x1DB954))
+        await ctx.send(embed=discord.Embed(description=f"⏮️ Quay lại: **{song.title[:60]}**", color=0x1DB954), delete_after=8)
 
 
 @bot.command(name="replay", aliases=["restart"])
@@ -974,7 +1338,7 @@ async def cmd_replay(ctx):
     song = await state.replay(ctx.channel)
     if not song:
         return await ctx.send(embed=discord.Embed(description="❌ Không có bài nào để phát lại.", color=0xFF6B6B))
-    await ctx.send(embed=discord.Embed(description=f"🔁 Đang phát lại: **{song.title[:60]}**", color=0x1DB954))
+    await ctx.send(embed=discord.Embed(description=f"🔁 Đang phát lại: **{song.title[:60]}**", color=0x1DB954), delete_after=8)
 
 
 @bot.command(name="skipto", aliases=["jump"])
@@ -988,7 +1352,7 @@ async def cmd_skipto(ctx, index: int):
         target = state.skipto(index)
     except IndexError as exc:
         return await ctx.send(embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B))
-    await ctx.send(embed=discord.Embed(description=f"⏭️ Nhảy tới bài **#{index}**: **{target.title[:60]}**", color=0x1DB954))
+    await ctx.send(embed=discord.Embed(description=f"⏭️ Nhảy tới bài **#{index}**: **{target.title[:60]}**", color=0x1DB954), delete_after=8)
     if not state.playing() and not state.paused():
         await state.advance(ctx.channel)
 
@@ -1004,10 +1368,11 @@ async def cmd_move(ctx, from_pos: int, to_pos: int):
         moved = state.move_track(from_pos, to_pos)
     except IndexError as exc:
         return await ctx.send(embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B))
+    await state.sync_now_playing_msg()
     await ctx.send(embed=discord.Embed(
         description=f"↕️ Đã chuyển **{moved.title[:55]}** từ `#{from_pos}` → `#{to_pos}`.",
         color=0x1DB954,
-    ))
+    ), delete_after=8)
 
 
 @bot.command(name="stop")
@@ -1044,9 +1409,9 @@ async def cmd_pause(ctx):
     state = gs(ctx.guild)
     if state.pause():
         await state.sync_now_playing_msg()
-        await ctx.send(embed=discord.Embed(description="⏸️ Đã tạm dừng.", color=0xFFA500))
+        await ctx.send(embed=discord.Embed(description="⏸️ Đã tạm dừng.", color=0xFFA500), delete_after=8)
     elif state.paused():
-        await ctx.send(embed=discord.Embed(description="⚠️ Nhạc đã đang bị tạm dừng.", color=0xFFA500))
+        await ctx.send(embed=discord.Embed(description="⚠️ Nhạc đã đang bị tạm dừng.", color=0xFFA500), delete_after=6)
     else:
         await ctx.send(embed=discord.Embed(description="❌ Không có bài nào đang phát.", color=0xFF6B6B))
 
@@ -1060,11 +1425,75 @@ async def cmd_resume(ctx):
     state = gs(ctx.guild)
     if state.resume():
         await state.sync_now_playing_msg()
-        await ctx.send(embed=discord.Embed(description="▶️ Đã tiếp tục phát.", color=0x1DB954))
+        await ctx.send(embed=discord.Embed(description="▶️ Đã tiếp tục phát.", color=0x1DB954), delete_after=8)
     elif state.playing():
-        await ctx.send(embed=discord.Embed(description="⚠️ Nhạc đang phát bình thường rồi.", color=0xFFA500))
+        await ctx.send(embed=discord.Embed(description="⚠️ Nhạc đang phát bình thường rồi.", color=0xFFA500), delete_after=6)
     else:
         await ctx.send(embed=discord.Embed(description="❌ Không có bài nào đang phát.", color=0xFF6B6B))
+
+
+def parse_time_to_seconds(raw: str) -> int:
+    """Parse '90', '1:30', hoặc '1:02:30' thành tổng số giây."""
+    s = raw.strip()
+    if s.isdigit():
+        return int(s)
+    parts = s.split(":")
+    if 2 <= len(parts) <= 3 and all(p.isdigit() for p in parts):
+        nums = [int(p) for p in parts]
+        if len(nums) == 2:
+            return nums[0] * 60 + nums[1]
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    raise ValueError("Định dạng thời gian không hợp lệ. VD: `90` hoặc `1:30`.")
+
+
+@bot.command(name="seek", aliases=["tua"])
+@commands.guild_only()
+async def cmd_seek(ctx, *, timestamp: str):
+    """Tua bài đang phát tới vị trí cụ thể. VD: seek 1:30 hoặc seek 90"""
+    if not await _require_same_voice_ctx(ctx):
+        return
+    state = gs(ctx.guild)
+    if not state.current:
+        return await ctx.send(embed=discord.Embed(description="❌ Không có bài nào đang phát.", color=0xFF6B6B))
+    try:
+        secs = parse_time_to_seconds(timestamp)
+    except ValueError as exc:
+        return await ctx.send(embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B))
+    await state.seek_to(secs, ctx.channel)
+    fmt = str(datetime.timedelta(seconds=secs))
+    await ctx.send(embed=discord.Embed(description=f"⏩ Đã tua tới **{fmt}**.", color=0x1DB954), delete_after=8)
+
+
+@bot.command(name="filter", aliases=["fx", "eq"])
+@commands.guild_only()
+async def cmd_filter(ctx, preset: str = ""):
+    """Chọn hiệu ứng âm thanh: off, bassboost, nightcore, slowed, 8d."""
+    if not await _require_same_voice_ctx(ctx):
+        return
+    state = gs(ctx.guild)
+    if not preset:
+        view = FilterSelectView(state)
+        return await ctx.send(
+            embed=discord.Embed(
+                title="🎧 Bộ lọc âm thanh (Audio Filter)",
+                description=(
+                    f"Đang dùng: **{audio_source.AUDIO_FILTER_LABELS.get(state.audio_filter, 'Mặc định')}**\n"
+                    f"Chọn hiệu ứng bên dưới hoặc gõ `{PREFIX}filter <off|bassboost|nightcore|slowed|8d>`"
+                ),
+                color=0x5865F2,
+            ),
+            view=view,
+        )
+    try:
+        chosen = await state.set_filter(preset, ctx.channel)
+    except ValueError:
+        opts = ", ".join(f"`{k}`" for k in audio_source.AUDIO_FILTERS)
+        return await ctx.send(embed=discord.Embed(
+            description=f"❌ Filter không hợp lệ. Các lựa chọn: {opts}", color=0xFF6B6B
+        ))
+    await state.sync_now_playing_msg()
+    label = audio_source.AUDIO_FILTER_LABELS.get(chosen, chosen)
+    await ctx.send(embed=discord.Embed(description=f"🎧 Đã bật bộ lọc: **{label}**", color=0x1DB954), delete_after=8)
 
 
 @bot.command(name="nowplaying", aliases=["np", "current"])
@@ -1106,7 +1535,7 @@ async def cmd_loop(ctx):
     else:
         desc = "➡️ Loop **TẮT**."
     await state.sync_now_playing_msg()
-    await ctx.send(embed=discord.Embed(description=desc, color=0x1DB954))
+    await ctx.send(embed=discord.Embed(description=desc, color=0x1DB954), delete_after=8)
 
 
 @bot.command(name="shuffle", aliases=["sh"])
@@ -1119,7 +1548,7 @@ async def cmd_shuffle(ctx):
     if not state.shuffle():
         return await ctx.send(embed=discord.Embed(description="❌ Queue trống.", color=0xFF6B6B))
     await state.sync_now_playing_msg()
-    await ctx.send(embed=discord.Embed(description="🔀 Đã xáo trộn queue!", color=0x1DB954))
+    await ctx.send(embed=discord.Embed(description="🔀 Đã xáo trộn queue!", color=0x1DB954), delete_after=8)
 
 
 @bot.command(name="volume", aliases=["vol", "v"])
@@ -1134,7 +1563,7 @@ async def cmd_volume(ctx, vol: int):
     state.set_volume(vol)
     await state.sync_now_playing_msg()
     bar = "█" * (vol // 10) + "░" * (10 - vol // 10)
-    await ctx.send(embed=discord.Embed(description=f"🔊 **{vol}%** `{bar}`", color=0x1DB954))
+    await ctx.send(embed=discord.Embed(description=f"🔊 **{vol}%** `{bar}`", color=0x1DB954), delete_after=8)
 
 
 @bot.command(name="remove", aliases=["rm", "del"])
@@ -1193,12 +1622,81 @@ async def cmd_clear(ctx):
         await msg.edit(embed=discord.Embed(description="✅ Đã hủy.", color=0xAAAAAA), view=None)
 
 
+EMPTY_ROOM_TIMEOUT = 60.0
+
+
+def _schedule_idle_leave_if_needed(guild: discord.Guild, state: GuildPlayer) -> None:
+    """Khi 24/7 TẮT và phòng voice không còn người thật, hẹn giờ tự rời kênh."""
+    if state.always_24_7:
+        state._cancel_idle_leave()
+        return
+    vc = guild.voice_client or state.voice
+    if not vc or not vc.is_connected() or not vc.channel:
+        return
+    humans = [m for m in vc.channel.members if not m.bot]
+    if humans:
+        state._cancel_idle_leave()
+        return
+    if state.idle_leave_task and not state.idle_leave_task.done():
+        return
+
+    async def _auto_leave_empty():
+        try:
+            await asyncio.sleep(EMPTY_ROOM_TIMEOUT)
+            if state.always_24_7:
+                return
+            vc_now = guild.voice_client or state.voice
+            if not vc_now or not vc_now.is_connected() or not vc_now.channel:
+                return
+            if any(not m.bot for m in vc_now.channel.members):
+                return
+            state.manual_leave = True
+            await state.stop_and_reset()
+            await vc_now.disconnect(force=True)
+            state.voice = None
+            if state.text_channel:
+                try:
+                    await state.text_channel.send(embed=discord.Embed(
+                        description="💤 Phòng voice trống người (chế độ 24/7 đang tắt) — Bot đã tự rời kênh.",
+                        color=0xAAAAAA,
+                    ))
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
+    state.idle_leave_task = asyncio.create_task(_auto_leave_empty())
+
+
+@bot.command(name="247", aliases=["alwayson", "stay"])
+@commands.guild_only()
+async def cmd_247(ctx):
+    """Bật/Tắt chế độ 24/7 (mặc định luôn BẬT)."""
+    if not await _require_same_voice_ctx(ctx):
+        return
+    state = gs(ctx.guild)
+    enabled = state.toggle_247()
+    await state.sync_now_playing_msg()
+    if enabled:
+        desc = "🟢 **Chế độ 24/7: ĐÃ BẬT** — Bot sẽ giữ kết nối voice 24/7 ngay cả khi hết nhạc hoặc trống người."
+        color = 0x1DB954
+    else:
+        desc = "⚪ **Chế độ 24/7: ĐÃ TẮT** — Bot sẽ tự rời kênh sau 60 giây nếu phòng voice không còn người."
+        color = 0xFFA500
+        _schedule_idle_leave_if_needed(ctx.guild, state)
+    await ctx.send(embed=discord.Embed(description=desc, color=color), delete_after=10)
+
+
 @bot.command(name="join", aliases=["j"])
 @commands.guild_only()
 async def cmd_join(ctx):
     """Kéo bot vào kênh của bạn."""
     vc = await ensure_voice(ctx.guild, ctx.author)
-    await ctx.send(embed=discord.Embed(description=f"✅ Đã vào **{vc.channel.name}**", color=0x1DB954))
+    state = gs(ctx.guild)
+    badge = "🟢 24/7 đang BẬT" if state.always_24_7 else "⚪ 24/7 đang TẮT"
+    await ctx.send(embed=discord.Embed(
+        description=f"✅ Đã vào **{vc.channel.name}** ({badge})", color=0x1DB954
+    ))
 
 
 @bot.command(name="leave", aliases=["dc", "bye"])
@@ -1210,6 +1708,9 @@ async def cmd_leave(ctx):
     state = gs(ctx.guild)
     vc = ctx.guild.voice_client or state.voice
     if vc and vc.is_connected():
+        state.manual_leave = True
+        state._cancel_idle_leave()
+        state._cancel_disconnect_grace()
         await state.stop_and_reset()
         await vc.disconnect(force=True)
         state.voice = None
@@ -1224,13 +1725,60 @@ async def cmd_status(ctx):
     uptime = str(datetime.timedelta(seconds=int(time.monotonic() - BOT_START_TIME)))
     active_vcs = len(bot.voice_clients)
     playing_now = sum(1 for st in _states.values() if st.playing())
-    e = discord.Embed(title="📊 Trạng thái Bot", color=0x1DB954)
+    mode_247 = "🟢 BẬT (Mặc định)"
+    if ctx.guild:
+        st = gs(ctx.guild)
+        mode_247 = "🟢 BẬT" if st.always_24_7 else "⚪ TẮT"
+    e = discord.Embed(title="📊 Trạng thái Music Bot v4.0", color=0x1DB954)
     e.add_field(name="📶 Ping", value=f"{round(bot.latency * 1000)} ms", inline=True)
     e.add_field(name="🏠 Tổng Server", value=str(len(bot.guilds)), inline=True)
     e.add_field(name="🔊 Voice Đang Kết Nối", value=f"{active_vcs} ({playing_now} đang phát)", inline=True)
+    e.add_field(name="🌙 Chế độ 24/7", value=mode_247, inline=True)
     e.add_field(name="⚡ Stream Cache", value=f"{len(audio_source.stream_cache)} bài", inline=True)
     e.add_field(name="⏱ Uptime", value=uptime, inline=True)
     await ctx.send(embed=e)
+
+
+class PlaylistHubView(discord.ui.View):
+    """Nút thao tác nhanh ngay dưới lệnh !pl."""
+
+    def __init__(self, author: discord.Member):
+        super().__init__(timeout=180)
+        self.author = author
+
+    @discord.ui.button(label="📂 Playlist của tôi", style=discord.ButtonStyle.primary)
+    async def btn_list(self, interaction: discord.Interaction, button: discord.ui.Button):
+        playlists = await asyncio.to_thread(pm.list_playlists, interaction.user.id)
+        if not playlists:
+            return await interaction.response.send_message(
+                embed=discord.Embed(description="📭 Bạn chưa có playlist nào. Bấm **Tạo Playlist mới**!", color=0xAAAAAA),
+                view=PlaylistEmptyCreateView(),
+                ephemeral=True,
+            )
+        e = discord.Embed(title=f"📂 Playlist của {interaction.user.display_name}", color=0x5865F2)
+        for pl in playlists[:10]:
+            e.add_field(name=f"📂 {pl['name']}", value=f"🎵 {pl['track_count']} bài", inline=True)
+        await interaction.response.send_message(
+            embed=e,
+            view=PlaylistListView(playlists, interaction.user.id, interaction.user),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="➕ Tạo Playlist mới", style=discord.ButtonStyle.success)
+    async def btn_create(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(CreatePlaylistModal())
+
+    @discord.ui.button(label="❤️ Phát Favorites", style=discord.ButtonStyle.secondary)
+    async def btn_fav(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            pl_data = await asyncio.to_thread(pm.get_playlist, interaction.user.id, "favorites")
+        except pm.PlaylistError:
+            return await interaction.response.send_message(
+                embed=discord.Embed(description="❤️ Bạn chưa có playlist `favorites`.", color=0xFFA500),
+                ephemeral=True,
+            )
+        await interaction.response.defer()
+        await _load_playlist_to_queue(interaction, pl_data, shuffle=False)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1264,7 +1812,7 @@ async def cmd_playlist(ctx):
         f"`{p}savequeue <tên>` / `{p}saveq` — Lưu queue hiện tại\n"
     ))
     e.set_footer(text="Playlist được lưu vĩnh viễn, an toàn đa người dùng!")
-    await ctx.send(embed=e)
+    await ctx.send(embed=e, view=PlaylistHubView(ctx.author))
 
 
 @cmd_playlist.command(name="create", aliases=["new", "c"])
@@ -1548,35 +2096,9 @@ async def cmd_savequeue(ctx, *, name: str):
 
 @bot.command(name="help", aliases=["h"])
 async def cmd_help(ctx):
-    """Xem toàn bộ lệnh."""
-    p = PREFIX if PREFIX else ""
-    e = discord.Embed(title="🎵 Music Bot v4.0 — Hướng dẫn sử dụng", color=0x1DB954)
-    e.add_field(name="▶️ Phát nhạc", inline=False, value=(
-        f"`{p}play <tên/URL/GDrive>` (hoặc đính kèm file) — Phát nhạc\n"
-        f"`{p}search <tên>` — Tìm và chọn bài bằng Dropdown\n"
-        f"`{p}playnext <tên/URL>` — Thêm vào **đầu** queue\n"
-        f"`{p}skip` / `{p}s` — Bỏ qua bài | `{p}back` — Quay lại bài trước\n"
-        f"`{p}replay` — Phát lại bài hiện tại | `{p}skipto <số>` — Nhảy tới bài\n"
-        f"`{p}pause` / `{p}resume` — Tạm dừng / Tiếp tục\n"
-        f"`{p}stop` — Dừng & xóa queue | `{p}np` — Xem bài đang phát"
-    ))
-    e.add_field(name="📋 Queue", inline=False, value=(
-        f"`{p}queue` / `{p}q` — Xem danh sách (nút ◀▶🔄🔀)\n"
-        f"`{p}shuffle` / `{p}sh` — Xáo trộn queue\n"
-        f"`{p}loop` / `{p}l` — Chuyển loop: OFF → Playlist → Single\n"
-        f"`{p}move <từ> <tới>` — Đổi vị trí bài trong queue\n"
-        f"`{p}remove <số>` / `{p}rm 3-10` — Xóa bài khỏi queue\n"
-        f"`{p}clear` — Xóa sạch hàng chờ"
-    ))
-    e.add_field(name="📂 Playlist & Hệ thống", inline=False, value=(
-        f"`{p}pl` — Xem tất cả lệnh playlist cá nhân\n"
-        f"`{p}savequeue <tên>` — Lưu queue thành playlist\n"
-        f"`{p}volume <0-100>` / `{p}vol` — Chỉnh âm lượng\n"
-        f"`{p}join` / `{p}leave` — Kéo / Đuổi bot khỏi voice\n"
-        f"`{p}status` — Xem ping, uptime & tình trạng đa server"
-    ))
-    e.set_footer(text="Music Bot v4.0 | Multi-Server Ready & Auto-Retry")
-    await ctx.send(embed=e)
+    """Xem toàn bộ lệnh (có các tab chuyển mục)."""
+    view = HelpView("play")
+    await ctx.send(embed=view.build_embed(), view=view)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1586,16 +2108,17 @@ async def cmd_help(ctx):
 @bot.event
 async def setup_hook():
     bot.add_view(PlayerView())
+    bot.add_view(Idle247View())
 
 
 @bot.event
 async def on_ready():
-    log.info("%s online! Prefix: '%s' | Guilds: %d", bot.user, PREFIX, len(bot.guilds))
+    log.info("%s online! Prefix: '%s' | Guilds: %d | 24/7 Default: ON", bot.user, PREFIX, len(bot.guilds))
     p = PREFIX or ""
     Path("playlists").mkdir(exist_ok=True)
     Path("temp_audio").mkdir(exist_ok=True)
     await bot.change_presence(activity=discord.Activity(
-        type=discord.ActivityType.listening, name=f"{p}play | {p}pl | Music Bot"
+        type=discord.ActivityType.listening, name=f"{p}play | {p}pl | 24/7 Music"
     ))
 
 
@@ -1604,15 +2127,27 @@ async def on_guild_remove(guild: discord.Guild):
     state = _states.pop(guild.id, None)
     if state is not None:
         state._cancel_disconnect_grace()
+        state._cancel_idle_leave()
         await state.stop_and_reset()
 
 
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    if not bot.user or member.id != bot.user.id:
+    if not bot.user:
         return
     state = gs(member.guild)
 
+    # 1. Theo dõi người nghe khi chế độ 24/7 bị TẮT (khi 24/7 BẬT mặc định, không bao giờ tự rời)
+    if member.id != bot.user.id:
+        vc = member.guild.voice_client or state.voice
+        if vc and vc.is_connected() and vc.channel:
+            if after.channel == vc.channel and not member.bot:
+                state._cancel_idle_leave()
+            elif before.channel == vc.channel and after.channel != vc.channel:
+                _schedule_idle_leave_if_needed(member.guild, state)
+        return
+
+    # 2. Sự kiện Voice của chính Bot
     if before.channel is not None and after.channel is None:
         # Chờ 3 giây để phân biệt Discord transient reconnect với disconnect thật sự
         state._cancel_disconnect_grace()
@@ -1621,12 +2156,38 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
             try:
                 await asyncio.sleep(3.0)
                 vc = member.guild.voice_client
-                if vc is None or not vc.is_connected():
-                    await state.stop_and_reset()
-                    state.voice = None
-                    log.info("[Voice] Bot disconnected from %s (%s) — state reset.", before.channel.name, member.guild.id)
-                else:
+                if vc is not None and vc.is_connected():
                     state.voice = vc
+                    return
+
+                # Ở chế độ 24/7 mặc định: nếu không phải chủ động !leave, thử tự nối lại kênh cũ 1 lần
+                if (
+                    state.always_24_7
+                    and not state.manual_leave
+                    and state.last_voice_channel_id == before.channel.id
+                ):
+                    try:
+                        rejoined = await before.channel.connect(timeout=10.0, reconnect=True, self_deaf=True)
+                        state.voice = rejoined
+                        if isinstance(before.channel, discord.StageChannel):
+                            try:
+                                await member.guild.me.edit(suppress=False)
+                            except Exception:
+                                pass
+                        log.info("[24/7] Auto-rejoined %s (%s)", before.channel.name, member.guild.id)
+                        if (state.queue or state.current) and not state.playing() and not state.paused():
+                            if state.current is not None:
+                                state.queue.insert(0, state.current.clone_for_loop())
+                                state.current = None
+                            await state.advance(state.text_channel)
+                        return
+                    except Exception as exc:
+                        log.warning("[24/7] Auto-rejoin failed for guild %s: %s", member.guild.id, exc)
+
+                await state.stop_and_reset()
+                state.voice = None
+                state.manual_leave = False
+                log.info("[Voice] Bot disconnected from %s (%s) — state reset.", before.channel.name, member.guild.id)
             except asyncio.CancelledError:
                 pass
 
@@ -1634,11 +2195,14 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 
     elif before.channel is None and after.channel is not None:
         state._cancel_disconnect_grace()
+        state.manual_leave = False
+        state.last_voice_channel_id = after.channel.id
         if member.guild.voice_client:
             state.voice = member.guild.voice_client
 
     elif before.channel is not None and after.channel is not None and before.channel != after.channel:
         state._cancel_disconnect_grace()
+        state.last_voice_channel_id = after.channel.id
         state.voice = member.guild.voice_client or state.voice
         if state.voice and state.playing():
             state.voice.pause()

@@ -119,6 +119,8 @@ class Song:
         volume: float = 0.5,
         queue_len: int = 0,
         next_song: Optional["Song"] = None,
+        always_24_7: bool = True,
+        audio_filter: str = "off",
     ) -> discord.Embed:
         status = "⏸ Đang tạm dừng" if paused else "🎵 Đang phát"
         color  = 0xFFA500 if paused else 0x1DB954
@@ -130,6 +132,7 @@ class Song:
             description="\n".join(desc_lines),
             color=color,
         )
+        e.set_author(name="Discord Music Bot • Chế độ 24/7" if always_24_7 else "Discord Music Bot")
         if self.thumbnail:
             e.set_thumbnail(url=self.thumbnail)
 
@@ -138,8 +141,8 @@ class Song:
         e.add_field(name="🙋 Yêu cầu bởi", value=req_val,            inline=True)
         e.add_field(name="📡 Nguồn",        value=f"{self.source_emoji} {self.source.capitalize()}", inline=True)
 
-        if total > 0:
-            e.add_field(name="📋 Vị trí", value=f"{position}/{total}", inline=True)
+        pos_val = f"{position}/{total}" if total > 0 else "1/1"
+        e.add_field(name="📋 Vị trí", value=pos_val,                  inline=True)
         e.add_field(name="🔁 Loop",   value=loop_label,               inline=True)
         e.add_field(name="🔊 Vol",    value=f"{int(volume * 100)}%", inline=True)
 
@@ -149,8 +152,13 @@ class Song:
                 value=f"{next_song.title[:55]} `[{next_song.duration_fmt}]`",
                 inline=False,
             )
-        if queue_len > 0:
-            e.set_footer(text=f"Còn {queue_len} bài trong hàng chờ")
+
+        footer_parts = ["🟢 24/7: BẬT" if always_24_7 else "⚪ 24/7: TẮT"]
+        if audio_filter and audio_filter != "off":
+            filter_label = audio_source.AUDIO_FILTER_LABELS.get(audio_filter, audio_filter)
+            footer_parts.append(filter_label)
+        footer_parts.append(f"Còn {queue_len} bài chờ" if queue_len > 0 else "Hàng chờ trống")
+        e.set_footer(text="  |  ".join(footer_parts))
         return e
 
 
@@ -166,10 +174,12 @@ class GuildPlayer:
         guild: discord.Guild,
         loop_provider: Optional[Callable[[], asyncio.AbstractEventLoop]] = None,
         view_factory: Optional[Callable[["GuildPlayer"], discord.ui.View]] = None,
+        idle_view_factory: Optional[Callable[["GuildPlayer"], discord.ui.View]] = None,
     ):
         self.guild = guild
         self._loop_provider = loop_provider
         self.view_factory = view_factory
+        self.idle_view_factory = idle_view_factory
 
         self.queue: list[Song] = []
         self.played_history: list[Song] = []
@@ -177,7 +187,11 @@ class GuildPlayer:
 
         self.loop: int = LOOP_OFF
         self.volume: float = 0.5
+        self.always_24_7: bool = True  # Chế độ 24/7 mặc định BẬT
+        self.audio_filter: str = "off"
         self.voice: Optional[discord.VoiceClient] = None
+        self.last_voice_channel_id: Optional[int] = None
+        self.manual_leave: bool = False
         self.text_channel: Optional[discord.abc.Messageable] = None
         self.now_playing_msg: Optional[discord.Message] = None
 
@@ -194,9 +208,12 @@ class GuildPlayer:
         self.started_at: Optional[float] = None
         self.paused_at: Optional[float] = None
         self.paused_total: float = 0.0
+        self.seek_offset: int = 0
+        self.pending_seek: int = 0
 
         self.prefetch_task: Optional[asyncio.Task] = None
         self.disconnect_task: Optional[asyncio.Task] = None
+        self.idle_leave_task: Optional[asyncio.Task] = None
 
     def _get_event_loop(self) -> Optional[asyncio.AbstractEventLoop]:
         if self._loop_provider:
@@ -226,7 +243,7 @@ class GuildPlayer:
         if self.started_at is None:
             return 0
         now = self.paused_at if self.paused_at is not None else time.monotonic()
-        return max(0, int(now - self.started_at - self.paused_total))
+        return max(0, self.seek_offset + int(now - self.started_at - self.paused_total))
 
     def mark_paused(self) -> None:
         if self.paused_at is None:
@@ -246,6 +263,17 @@ class GuildPlayer:
         if self.disconnect_task and not self.disconnect_task.done():
             self.disconnect_task.cancel()
         self.disconnect_task = None
+
+    def _cancel_idle_leave(self) -> None:
+        if self.idle_leave_task and not self.idle_leave_task.done():
+            self.idle_leave_task.cancel()
+        self.idle_leave_task = None
+
+    def toggle_247(self) -> bool:
+        self.always_24_7 = not self.always_24_7
+        if self.always_24_7:
+            self._cancel_idle_leave()
+        return self.always_24_7
 
     # ── Queue Management ──────────────────────────────────────
 
@@ -379,9 +407,12 @@ class GuildPlayer:
         if target is None:
             return None
         requeued = target.clone_for_loop()
+        if self.current is not None and self.play_count > 0:
+            self.play_count -= 1
         self.queue.insert(0, requeued)
         self.current = None
         self.skip_requested = False
+        self.pending_seek = 0
 
         self.playback_token += 1
         if self.voice and (self.voice.is_playing() or self.voice.is_paused()):
@@ -389,6 +420,39 @@ class GuildPlayer:
 
         await self.advance(channel or self.text_channel)
         return requeued
+
+    async def seek_to(self, seconds: int, channel=None) -> Optional[Song]:
+        """Tua bài đang phát tới vị trí `seconds`."""
+        if self.current is None:
+            return None
+        target_sec = max(0, int(seconds))
+        if self.current.duration > 0:
+            target_sec = min(target_sec, max(0, self.current.duration - 1))
+        requeued = self.current.clone_for_loop()
+        if self.play_count > 0:
+            self.play_count -= 1
+        self.queue.insert(0, requeued)
+        self.current = None
+        self.skip_requested = False
+        self.pending_seek = target_sec
+
+        self.playback_token += 1
+        if self.voice and (self.voice.is_playing() or self.voice.is_paused()):
+            self.voice.stop()
+
+        await self.advance(channel or self.text_channel)
+        return requeued
+
+    async def set_filter(self, filter_name: str, channel=None) -> str:
+        """Đổi bộ lọc âm thanh (off / bassboost / nightcore / slowed / 8d) và áp dụng ngay."""
+        key = filter_name.lower().strip()
+        if key not in audio_source.AUDIO_FILTERS:
+            raise ValueError(f"Filter không hợp lệ: {filter_name}")
+        self.audio_filter = key
+        if self.current is not None and (self.playing() or self.paused()):
+            current_elapsed = self.elapsed_seconds()
+            await self.seek_to(current_elapsed, channel=channel)
+        return key
 
     def reset(self, clear_loop: bool = False) -> None:
         self.stopping = True
@@ -403,6 +467,8 @@ class GuildPlayer:
         self.started_at = None
         self.paused_at = None
         self.paused_total = 0.0
+        self.seek_offset = 0
+        self.pending_seek = 0
         if clear_loop:
             self.loop = LOOP_OFF
 
@@ -431,6 +497,8 @@ class GuildPlayer:
             volume=self.volume,
             queue_len=len(self.queue),
             next_song=next_song,
+            always_24_7=self.always_24_7,
+            audio_filter=self.audio_filter,
         )
 
     async def _disable_old_now_playing(self) -> None:
@@ -546,15 +614,26 @@ class GuildPlayer:
                         self.started_at = None
                         self.paused_at = None
                         self.paused_total = 0.0
+                        self.seek_offset = 0
+                        self.pending_seek = 0
                         await self._disable_old_now_playing()
-                        if not self.stopping:
-                            await self._send_channel_embed(
-                                ch,
-                                discord.Embed(
-                                    description="✅ Đã phát hết danh sách. Thêm bài bằng `play` hoặc `pl load`!",
-                                    color=0x1DB954,
-                                ),
-                            )
+                        if not self.stopping and ch is not None:
+                            if self.always_24_7:
+                                idle_desc = (
+                                    "🌙 **Đã phát hết danh sách!**\n"
+                                    "Bot vẫn đang giữ kết nối **24/7** trong kênh voice.\n"
+                                    "Bấm nút bên dưới hoặc gõ `play` / `pl load` để nghe tiếp."
+                                )
+                            else:
+                                idle_desc = "✅ **Đã phát hết danh sách.** Thêm bài bằng `play` hoặc `pl load`!"
+                            idle_view = self.idle_view_factory(self) if self.idle_view_factory else None
+                            try:
+                                await ch.send(
+                                    embed=discord.Embed(description=idle_desc, color=0x1DB954),
+                                    view=idle_view,
+                                )
+                            except Exception:
+                                pass
                         return
 
                 self.skip_requested = False
@@ -636,12 +715,20 @@ class GuildPlayer:
                 song.stream_fetched_at = time.monotonic()
 
                 # 3. Tạo FFmpeg source
+                seek_pos = self.pending_seek
+                self.pending_seek = 0
                 try:
+                    extra_src_kwargs = {}
+                    if seek_pos > 0:
+                        extra_src_kwargs["seek_seconds"] = seek_pos
+                    if self.audio_filter and self.audio_filter != "off":
+                        extra_src_kwargs["audio_filter"] = self.audio_filter
                     src = audio_source.create_audio_source(
                         stream_url=song.stream_url,
                         source=song.source,
                         volume=self.volume,
                         http_headers=song.stream_headers,
+                        **extra_src_kwargs,
                     )
                 except Exception as exc:
                     self.error_streak += 1
@@ -671,9 +758,11 @@ class GuildPlayer:
                     continue
 
                 # 4. Bắt đầu phát
+                self._cancel_idle_leave()
                 self.error_streak = 0
                 self.current = song
                 self.play_count += 1
+                self.seek_offset = seek_pos
                 self.started_at = time.monotonic()
                 self.paused_at = None
                 self.paused_total = 0.0
