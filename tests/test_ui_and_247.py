@@ -160,11 +160,12 @@ async def test_stateless_player_view_3_rows_help_view_and_seek_filter():
          patch("audio_source.create_audio_source", side_effect=_dummy_pcm):
         await state.advance(ch)
 
-        # Kiểm tra nút 24/7 mặc định màu xanh trên PlayerView
+        # Kiểm tra nút 24/7 mặc định màu xanh & nút Shuffle không bị disable
         v_on = bot_mod.PlayerView.from_state(state)
         assert v_on.btn_247.label == "🟢 24/7"
         assert v_on.btn_247.style == discord.ButtonStyle.success
         assert v_on.btn_filter.style == discord.ButtonStyle.secondary
+        assert v_on.btn_shuffle.disabled is False
 
         # Kiểm tra seek_to(90) và set_filter("bassboost")
         await state.seek_to(90, ch)

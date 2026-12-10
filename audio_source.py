@@ -163,15 +163,13 @@ stream_cache = StreamCache(ttl_seconds=1500, max_size=500)
 # ─────────────────────────────────────────────────────────────
 
 def is_youtube_mix_watch_url(query: str) -> bool:
-    """Phát hiện YouTube Mix/Radio vô tận (watch?v=...&list=RD... hoặc list=LM...) để tránh load vô hạn."""
+    """Phát hiện YouTube Mix/Radio (watch?v=...&list=RD... hoặc list=LM...) để giới hạn số bài hợp lý thay vì chỉ lấy 1 bài."""
     if not query.startswith(("http://", "https://")):
         return False
     parsed = urlparse(query)
     if "youtube.com" not in parsed.netloc.lower() and "youtu.be" not in parsed.netloc.lower():
         return False
     qs = parse_qs(parsed.query)
-    if "v" not in qs and "youtu.be" not in parsed.netloc.lower():
-        return False
     lists = qs.get("list", [])
     return any(lst.startswith(("RD", "LM")) for lst in lists)
 
@@ -223,12 +221,12 @@ async def fetch_entries(query: str, max_playlist_items: int = 200) -> tuple[list
     """
     opts = copy.deepcopy(YTDL_BASE_OPTS)
     opts["ignoreerrors"] = True
-    opts["playlistend"] = max_playlist_items
+    opts["noplaylist"] = False
+    # Với YouTube Mix (list=RD.../LM...), vẫn load cả playlist nhưng giới hạn 50 bài cho nhanh & ổn định
+    opts["playlistend"] = min(max_playlist_items, 50) if is_youtube_mix_watch_url(query) else max_playlist_items
 
     if not query.startswith(("http://", "https://")) and "soundcloud" in query.lower():
         opts["default_search"] = "scsearch"
-    if is_youtube_mix_watch_url(query):
-        opts["noplaylist"] = True
 
     def _run():
         with yt_dlp.YoutubeDL(opts) as ytdl:

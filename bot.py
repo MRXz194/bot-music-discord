@@ -198,7 +198,7 @@ class PlayerView(discord.ui.View):
         view = cls()
         # Cập nhật trạng thái nút dựa theo state của riêng guild này (không mutate instance dùng chung)
         view.btn_prev.disabled = (len(state.played_history) == 0)
-        view.btn_shuffle.disabled = (len(state.queue) == 0)
+        view.btn_shuffle.disabled = False
 
         if state.paused():
             view.btn_pause.label = "▶"
@@ -1027,6 +1027,8 @@ class SearchDropdown(discord.ui.Select):
         await interaction.message.edit(content=None, embed=e, view=None)
         if not state.playing() and not state.paused():
             await state.advance(interaction.channel)
+        else:
+            await state.sync_now_playing_msg()
 
 
 class SearchViewUI(discord.ui.View):
@@ -1057,6 +1059,8 @@ class SearchViewUI(discord.ui.View):
         await interaction.message.edit(content=None, embed=e, view=None)
         if not state.playing() and not state.paused():
             await state.advance(interaction.channel)
+        else:
+            await state.sync_now_playing_msg()
 
     @discord.ui.button(label="✖ Đóng", style=discord.ButtonStyle.secondary, row=1)
     async def btn_close(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1153,6 +1157,8 @@ async def _load_playlist_to_queue(ctx_or_interaction, pl_data: dict, shuffle: bo
 
     if not state.playing() and not state.paused():
         await state.advance(channel)
+    else:
+        await state.sync_now_playing_msg()
 
 
 async def _resolve_input_tracks(ctx, query: str) -> tuple[list[dict], int, list[str]]:
@@ -1282,6 +1288,8 @@ async def _handle_play(ctx, query: str, play_next: bool = False):
     await msg.edit(embed=e)
     if not state.playing() and not state.paused():
         await state.advance(ctx.channel)
+    else:
+        await state.sync_now_playing_msg()
 
 
 @bot.command(name="play", aliases=["p"])
@@ -2160,20 +2168,25 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                     state.voice = vc
                     return
 
-                # Ở chế độ 24/7 mặc định: nếu không phải chủ động !leave, thử tự nối lại kênh cũ 1 lần
+                # Ở chế độ 24/7 mặc định: nếu không phải chủ động !leave, thử tự nối lại kênh cũ 1 lần (có voice_lock)
                 if (
                     state.always_24_7
                     and not state.manual_leave
                     and state.last_voice_channel_id == before.channel.id
                 ):
                     try:
-                        rejoined = await before.channel.connect(timeout=10.0, reconnect=True, self_deaf=True)
-                        state.voice = rejoined
-                        if isinstance(before.channel, discord.StageChannel):
-                            try:
-                                await member.guild.me.edit(suppress=False)
-                            except Exception:
-                                pass
+                        async with state.voice_lock:
+                            vc_check = member.guild.voice_client
+                            if vc_check is not None and vc_check.is_connected():
+                                state.voice = vc_check
+                                return
+                            rejoined = await before.channel.connect(timeout=10.0, reconnect=True, self_deaf=True)
+                            state.voice = rejoined
+                            if isinstance(before.channel, discord.StageChannel):
+                                try:
+                                    await member.guild.me.edit(suppress=False)
+                                except Exception:
+                                    pass
                         log.info("[24/7] Auto-rejoined %s (%s)", before.channel.name, member.guild.id)
                         if (state.queue or state.current) and not state.playing() and not state.paused():
                             if state.current is not None:
@@ -2264,7 +2277,7 @@ def main():
     token = os.getenv("DISCORD_TOKEN")
     if not token:
         raise ValueError("Thiếu DISCORD_TOKEN trong .env!")
-    bot.run(token)
+    bot.run(token, log_handler=None)
 
 
 if __name__ == "__main__":

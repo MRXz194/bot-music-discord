@@ -214,6 +214,7 @@ class GuildPlayer:
         self.prefetch_task: Optional[asyncio.Task] = None
         self.disconnect_task: Optional[asyncio.Task] = None
         self.idle_leave_task: Optional[asyncio.Task] = None
+        self._advance_pending: bool = False
 
     def _get_event_loop(self) -> Optional[asyncio.AbstractEventLoop]:
         if self._loop_provider:
@@ -561,8 +562,22 @@ class GuildPlayer:
         ch = self.text_channel
 
         if self.lock.locked():
+            self._advance_pending = True
             return
 
+        while True:
+            self._advance_pending = False
+            await self._advance_locked(ch)
+            if (
+                not self._advance_pending
+                or self.stopping
+                or self.playing()
+                or self.paused()
+                or not self.queue
+            ):
+                return
+
+    async def _advance_locked(self, ch) -> None:
         async with self.lock:
             if self.stopping:
                 return
@@ -572,10 +587,10 @@ class GuildPlayer:
             if vc_live and (vc_live.is_playing() or vc_live.is_paused()):
                 return
 
-            # Chờ voice reconnect tối đa 8 giây (đọc lại voice_client MỖI vòng lặp)
+            # Chờ voice reconnect tối đa 3 giây (đọc lại voice_client MỖI vòng lặp)
             vc = None
-            for _ in range(16):
-                if self.stopping:
+            for _ in range(6):
+                if self.stopping or self.manual_leave:
                     return
                 candidate = getattr(self.guild, "voice_client", None) or self.voice
                 if candidate and candidate.is_connected():
@@ -777,6 +792,13 @@ class GuildPlayer:
 
                 try:
                     vc.play(src, after=after)
+                    log.info(
+                        "[Guild %s] Playing: %s (source=%s, queue=%d)",
+                        getattr(self.guild, "id", "?"),
+                        song.title[:60],
+                        song.source,
+                        len(self.queue),
+                    )
                 except Exception as exc:
                     self.error_streak += 1
                     self.current = None
