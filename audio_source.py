@@ -214,16 +214,16 @@ def _pick_audio_url(data: dict) -> Optional[str]:
 #  FETCH & SEARCH
 # ─────────────────────────────────────────────────────────────
 
-async def fetch_entries(query: str, max_playlist_items: int = 200) -> tuple[list[dict], int]:
+async def fetch_entries(query: str, max_playlist_items: Optional[int] = None) -> tuple[list[dict], int]:
     """
-    Tìm kiếm hoặc trích xuất URL/playlist.
+    Tìm kiếm hoặc trích xuất toàn bộ URL/playlist (không giới hạn số bài).
     Trả về (danh_sách_bài_hợp_lệ, số_bài_lỗi_đã_bỏ_qua).
     """
     opts = copy.deepcopy(YTDL_BASE_OPTS)
     opts["ignoreerrors"] = True
     opts["noplaylist"] = False
-    # Với YouTube Mix (list=RD.../LM...), vẫn load cả playlist nhưng giới hạn 50 bài cho nhanh & ổn định
-    opts["playlistend"] = min(max_playlist_items, 50) if is_youtube_mix_watch_url(query) else max_playlist_items
+    if max_playlist_items is not None:
+        opts["playlistend"] = max_playlist_items
 
     if not query.startswith(("http://", "https://")) and "soundcloud" in query.lower():
         opts["default_search"] = "scsearch"
@@ -238,10 +238,10 @@ async def fetch_entries(query: str, max_playlist_items: int = 200) -> tuple[list
         async with sem:
             data = await asyncio.wait_for(
                 loop.run_in_executor(_YTDL_EXECUTOR, _run),
-                timeout=45.0,
+                timeout=120.0,
             )
     except asyncio.TimeoutError as exc:
-        raise TimeoutError("⏳ Tìm kiếm quá lâu! Thử dùng URL trực tiếp hoặc playlist nhỏ hơn.") from exc
+        raise TimeoutError("⏳ Tải playlist quá lâu (>120s)! Hãy thử lại.") from exc
 
     if not data:
         return [], 0

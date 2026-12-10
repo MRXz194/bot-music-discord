@@ -599,8 +599,10 @@ class HelpView(discord.ui.View):
         if self.category == "queue":
             e = discord.Embed(title="📋 Hướng dẫn — Queue & Âm thanh", color=0x1DB954)
             e.description = (
-                f"`{p}queue [trang]` / `{p}q` — Xem danh sách chờ\n"
-                f"`{p}shuffle` / `{p}sh` — Xáo trộn thứ tự queue\n"
+                f"`{p}queue [trang]` / `{p}q` — Xem danh sách, nhảy trang & chọn bài trực tiếp\n"
+                f"`{p}pick <số>` / `{p}chon <số>` — Chọn phát ngay bài #N (không xóa bài khác)\n"
+                f"`{p}qfind <từ khóa>` — Tìm bài trong queue & chọn phát ngay\n"
+                f"`{p}shuffle` / `{p}sh` — Xáo trộn toàn bộ queue\n"
                 f"`{p}loop` / `{p}l` — Đổi chế độ lặp: OFF → Playlist → Single\n"
                 f"`{p}move <từ> <tới>` — Di chuyển vị trí bài\n"
                 f"`{p}remove <số>` / `{p}rm 3-10` — Xóa bài khỏi queue\n"
@@ -672,7 +674,195 @@ class HelpView(discord.ui.View):
 
 
 # ─────────────────────────────────────────────────────────────
-#  QUEUE VIEW (Phân trang + Làm mới + Shuffle)
+#  JUMP PAGE MODAL & SONG PICKER DROPDOWNS
+# ─────────────────────────────────────────────────────────────
+
+class JumpPageModal(discord.ui.Modal, title="🔢 Nhảy tới trang"):
+    page_input = discord.ui.TextInput(
+        label="Nhập số trang muốn xem",
+        placeholder="VD: 1, 5, 12...",
+        max_length=6,
+        required=True,
+    )
+
+    def __init__(self, parent_view):
+        super().__init__()
+        self.parent_view = parent_view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = str(self.page_input.value).strip()
+        if not raw.isdigit():
+            return await interaction.response.send_message(
+                embed=discord.Embed(description="❌ Vui lòng nhập số trang hợp lệ.", color=0xFF6B6B),
+                ephemeral=True,
+            )
+        self.parent_view.page = int(raw)
+        self.parent_view._update_buttons()
+        await interaction.response.edit_message(
+            embed=self.parent_view.build_embed(),
+            view=self.parent_view,
+        )
+
+
+class QueuePickDropdown(discord.ui.Select):
+    """Chọn trực tiếp 1 bài trong Queue để phát ngay (không xóa các bài khác)."""
+
+    def __init__(self, parent_view: "QueueView"):
+        self.parent_view = parent_view
+        state = parent_view.state
+        start = (parent_view.page - 1) * parent_view.PER_PAGE
+        end   = start + parent_view.PER_PAGE
+        options = []
+        for idx, s in enumerate(state.queue[start:end], start + 1):
+            label = f"#{idx}. {s.title}"[:100]
+            desc  = f"⏱ {s.duration_fmt} | {s.uploader[:50]}"[:100]
+            options.append(discord.SelectOption(label=label, value=str(idx), description=desc))
+        super().__init__(
+            placeholder=f"🎯 Chọn bài phát ngay (Trang {parent_view.page})…",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await _require_same_voice_inter(interaction):
+            return
+        idx = int(self.values[0])
+        state = self.parent_view.state
+        try:
+            picked = state.pick_track(idx)
+        except IndexError as exc:
+            return await interaction.response.send_message(
+                embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B),
+                ephemeral=True,
+            )
+        if not state.playing() and not state.paused():
+            await state.advance(interaction.channel)
+        self.parent_view._update_buttons()
+        await interaction.response.edit_message(
+            embed=self.parent_view.build_embed(),
+            view=self.parent_view,
+        )
+        await interaction.followup.send(
+            embed=discord.Embed(
+                description=f"🎯 Đang chuyển sang: **{picked.title[:60]}** *(giữ nguyên các bài còn lại trong queue)*",
+                color=0x1DB954,
+            ),
+            ephemeral=True,
+        )
+
+
+class PlaylistTrackPickDropdown(discord.ui.Select):
+    """Chọn 1 bài lẻ ngay bên trong Playlist cá nhân để thêm vào queue / phát."""
+
+    def __init__(self, parent_view: "PlaylistDetailView"):
+        self.parent_view = parent_view
+        tracks = parent_view.pl_data["tracks"]
+        start = (parent_view.page - 1) * parent_view.PER_PAGE
+        end   = start + parent_view.PER_PAGE
+        options = []
+        for idx, t in enumerate(tracks[start:end], start + 1):
+            title = str(t.get("title") or "Unknown")
+            dur   = pm.format_duration(t.get("duration") or 0)
+            src   = str(t.get("source") or "url").capitalize()
+            options.append(discord.SelectOption(
+                label=f"#{idx}. {title}"[:100],
+                value=str(idx - 1),
+                description=f"⏱ {dur} | 📡 {src}"[:100],
+            ))
+        super().__init__(
+            placeholder=f"🎵 Chọn 1 bài để phát / xếp vào queue (Trang {parent_view.page})…",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await ensure_voice(interaction.guild, interaction.user)
+        except commands.CommandError as err:
+            return await interaction.followup.send(
+                embed=discord.Embed(description=str(err), color=0xFF6B6B),
+                ephemeral=True,
+            )
+        t_idx = int(self.values[0])
+        tracks = self.parent_view.pl_data["tracks"]
+        if not (0 <= t_idx < len(tracks)):
+            return await interaction.followup.send(
+                embed=discord.Embed(description="❌ Bài hát không còn tồn tại trong playlist.", color=0xFF6B6B),
+                ephemeral=True,
+            )
+        song = Song(tracks[t_idx], interaction.user)
+        state = gs(interaction.guild)
+        added, _ = state.enqueue([song])
+        if added == 0:
+            return await interaction.followup.send(
+                embed=discord.Embed(description="❌ Queue đã đầy!", color=0xFF6B6B),
+                ephemeral=True,
+            )
+        if not state.playing() and not state.paused():
+            await state.advance(interaction.channel)
+            msg_txt = f"▶️ Đang phát: **{song.title[:60]}**"
+        else:
+            await state.sync_now_playing_msg()
+            msg_txt = f"✅ Đã xếp **{song.title[:60]}** vào cuối queue (vị trí `#{len(state.queue)}`)."
+        await interaction.followup.send(
+            embed=discord.Embed(description=msg_txt, color=0x1DB954),
+            ephemeral=True,
+        )
+
+
+class QueueSearchPickView(discord.ui.View):
+    """Dropdown chọn bài từ kết quả tìm kiếm trong queue (!qfind)."""
+
+    def __init__(self, state: GuildPlayer, matches: list[tuple[int, Song]]):
+        super().__init__(timeout=90)
+        self.state = state
+        options = [
+            discord.SelectOption(
+                label=f"#{idx}. {s.title}"[:100],
+                value=str(idx),
+                description=f"⏱ {s.duration_fmt} | {s.uploader[:50]}"[:100],
+            )
+            for idx, s in matches[:25]
+        ]
+        sel = discord.ui.Select(
+            placeholder="🎯 Chọn bài muốn phát ngay (không mất bài khác)…",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+        async def _on_pick(interaction: discord.Interaction):
+            if not await _require_same_voice_inter(interaction):
+                return
+            pos = int(sel.values[0])
+            try:
+                picked = self.state.pick_track(pos)
+            except IndexError as exc:
+                return await interaction.response.send_message(
+                    embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B),
+                    ephemeral=True,
+                )
+            if not self.state.playing() and not self.state.paused():
+                await self.state.advance(interaction.channel)
+            await interaction.response.edit_message(
+                embed=discord.Embed(
+                    description=f"🎯 Đang phát ngay: **{picked.title[:65]}** *(giữ nguyên queue còn lại)*",
+                    color=0x1DB954,
+                ),
+                view=None,
+            )
+
+        sel.callback = _on_pick
+        self.add_item(sel)
+
+
+# ─────────────────────────────────────────────────────────────
+#  QUEUE VIEW (Phân trang + Chọn bài + Nhảy trang + Làm mới + Shuffle)
 # ─────────────────────────────────────────────────────────────
 
 class QueueView(discord.ui.View):
@@ -682,6 +872,7 @@ class QueueView(discord.ui.View):
         super().__init__(timeout=120)
         self.state = state
         self.page  = max(1, page)
+        self._pick_select: Optional[discord.ui.Select] = None
         self._update_buttons()
 
     def _total_pages(self) -> int:
@@ -697,6 +888,14 @@ class QueueView(discord.ui.View):
         self.btn_prev.disabled = (self.page <= 1)
         self.btn_next.disabled = (self.page >= total)
         self.btn_page.label    = f"📄 {self.page}/{total}"
+        self.btn_page.disabled = (total <= 1)
+
+        if self._pick_select is not None:
+            self.remove_item(self._pick_select)
+            self._pick_select = None
+        if self.state.queue:
+            self._pick_select = QueuePickDropdown(self)
+            self.add_item(self._pick_select)
 
     def build_embed(self) -> discord.Embed:
         self._clamp_page()
@@ -730,7 +929,7 @@ class QueueView(discord.ui.View):
             color=0x1DB954,
         )
         e.set_footer(
-            text=f"Trang {self.page}/{self._total_pages()}  |  "
+            text=f"Trang {self.page}/{self._total_pages()} (bấm số trang để nhảy nhanh)  |  "
                  f"Loop: {state.loop_label()}  |  "
                  f"🔊 {int(state.volume * 100)}%  |  "
                  f"{'🟢 24/7' if state.always_24_7 else '⚪ 24/7 OFF'}  |  "
@@ -745,9 +944,9 @@ class QueueView(discord.ui.View):
         self._update_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="📄 1/1", style=discord.ButtonStyle.secondary, disabled=True, row=0)
+    @discord.ui.button(label="📄 1/1", style=discord.ButtonStyle.secondary, row=0)
     async def btn_page(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer()
+        await interaction.response.send_modal(JumpPageModal(self))
 
     @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary, row=0)
     async def btn_next(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -770,7 +969,7 @@ class QueueView(discord.ui.View):
         await self.state.sync_now_playing_msg()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="🧹 Xóa Queue", style=discord.ButtonStyle.danger, row=1)
+    @discord.ui.button(label="🧹 Xóa Queue", style=discord.ButtonStyle.danger, row=2)
     async def btn_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await _require_same_voice_inter(interaction):
             return
@@ -790,7 +989,7 @@ class QueueView(discord.ui.View):
 
 
 # ─────────────────────────────────────────────────────────────
-#  PLAYLIST DETAIL VIEW (phân trang có nút Load/Delete)
+#  PLAYLIST DETAIL VIEW (phân trang + chọn 1 bài + Load/Shuffle/Delete)
 # ─────────────────────────────────────────────────────────────
 
 class PlaylistDetailView(discord.ui.View):
@@ -801,6 +1000,7 @@ class PlaylistDetailView(discord.ui.View):
         self.pl_data = pl_data
         self.author  = author
         self.page    = 1
+        self._pick_select: Optional[discord.ui.Select] = None
         self._update_buttons()
 
     def _total_pages(self) -> int:
@@ -812,7 +1012,15 @@ class PlaylistDetailView(discord.ui.View):
         self.btn_prev.disabled   = (self.page <= 1)
         self.btn_next.disabled   = (self.page >= total)
         self.btn_page.label      = f"📄 {self.page}/{total}"
+        self.btn_page.disabled   = (total <= 1)
         self.btn_delete.disabled = (self.pl_data["owner_id"] != self.author.id)
+
+        if self._pick_select is not None:
+            self.remove_item(self._pick_select)
+            self._pick_select = None
+        if self.pl_data["tracks"]:
+            self._pick_select = PlaylistTrackPickDropdown(self)
+            self.add_item(self._pick_select)
 
     def build_embed(self) -> discord.Embed:
         pl     = self.pl_data
@@ -854,25 +1062,25 @@ class PlaylistDetailView(discord.ui.View):
         e.set_footer(text=f"Trang {self.page}/{self._total_pages()} | Cập nhật: {pl.get('updated_at', '')[:10]}")
         return e
 
-    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary, row=0)
     async def btn_prev(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.page > 1:
             self.page -= 1
         self._update_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="📄 1/1", style=discord.ButtonStyle.secondary, disabled=True)
+    @discord.ui.button(label="📄 1/1", style=discord.ButtonStyle.secondary, row=0)
     async def btn_page(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer()
+        await interaction.response.send_modal(JumpPageModal(self))
 
-    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary, row=0)
     async def btn_next(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.page < self._total_pages():
             self.page += 1
         self._update_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="▶️ Load", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="▶️ Load", style=discord.ButtonStyle.success, row=0)
     async def btn_load(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.author:
             return await interaction.response.send_message(
@@ -881,7 +1089,7 @@ class PlaylistDetailView(discord.ui.View):
         await interaction.response.defer()
         await _load_playlist_to_queue(interaction, self.pl_data, shuffle=False)
 
-    @discord.ui.button(label="🔀 Shuffle Load", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="🔀 Shuffle Load", style=discord.ButtonStyle.primary, row=0)
     async def btn_shuffle_load(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.author:
             return await interaction.response.send_message(
@@ -890,7 +1098,7 @@ class PlaylistDetailView(discord.ui.View):
         await interaction.response.defer()
         await _load_playlist_to_queue(interaction, self.pl_data, shuffle=True)
 
-    @discord.ui.button(label="🗑️ Xóa", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="🗑️ Xóa", style=discord.ButtonStyle.danger, row=2)
     async def btn_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.pl_data["owner_id"]:
             return await interaction.response.send_message(
@@ -1352,7 +1560,7 @@ async def cmd_replay(ctx):
 @bot.command(name="skipto", aliases=["jump"])
 @commands.guild_only()
 async def cmd_skipto(ctx, index: int):
-    """Nhảy thẳng tới bài thứ N trong queue."""
+    """Nhảy thẳng tới bài thứ N trong queue (bỏ qua các bài trước nó)."""
     if not await _require_same_voice_ctx(ctx):
         return
     state = gs(ctx.guild)
@@ -1363,6 +1571,48 @@ async def cmd_skipto(ctx, index: int):
     await ctx.send(embed=discord.Embed(description=f"⏭️ Nhảy tới bài **#{index}**: **{target.title[:60]}**", color=0x1DB954), delete_after=8)
     if not state.playing() and not state.paused():
         await state.advance(ctx.channel)
+
+
+@bot.command(name="pick", aliases=["chon", "playat"])
+@commands.guild_only()
+async def cmd_pick(ctx, index: int):
+    """Chọn phát ngay bài thứ N trong queue (GIỮ NGUYÊN tất cả các bài khác)."""
+    if not await _require_same_voice_ctx(ctx):
+        return
+    state = gs(ctx.guild)
+    try:
+        target = state.pick_track(index)
+    except IndexError as exc:
+        return await ctx.send(embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B))
+    await ctx.send(embed=discord.Embed(
+        description=f"🎯 Đã chọn phát ngay **#{index}**: **{target.title[:60]}** *(không xóa bài khác)*",
+        color=0x1DB954,
+    ), delete_after=8)
+    if not state.playing() and not state.paused():
+        await state.advance(ctx.channel)
+
+
+@bot.command(name="qfind", aliases=["findq", "searchq"])
+@commands.guild_only()
+async def cmd_qfind(ctx, *, keyword: str):
+    """Tìm bài theo tên bên trong queue hiện tại và chọn phát ngay."""
+    state = gs(ctx.guild)
+    if not state.queue:
+        return await ctx.send(embed=discord.Embed(description="📭 Queue đang trống.", color=0xAAAAAA))
+    matches = state.search_queue(keyword, limit=15)
+    if not matches:
+        return await ctx.send(embed=discord.Embed(
+            description=f"❌ Không tìm thấy bài nào khớp với `{keyword}` trong {len(state.queue)} bài đang chờ.",
+            color=0xFF6B6B,
+        ))
+    lines = [f"`#{idx:>3}.` {s.safe_title_link(52)} `[{s.duration_fmt}]`" for idx, s in matches]
+    e = discord.Embed(
+        title=f"🔍 Tìm thấy {len(matches)} bài khớp `{keyword}` trong Queue",
+        description="\n".join(lines),
+        color=0x1DB954,
+    )
+    e.set_footer(text=f"Chọn ở menu bên dưới hoặc gõ {PREFIX}pick <số> để phát ngay")
+    await ctx.send(embed=e, view=QueueSearchPickView(state, matches))
 
 
 @bot.command(name="move", aliases=["mv"])

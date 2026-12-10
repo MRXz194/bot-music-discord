@@ -22,7 +22,7 @@ LOOP_OFF      = 0
 LOOP_PLAYLIST = 1
 LOOP_SINGLE   = 2
 
-MAX_QUEUE_SIZE         = 500
+MAX_QUEUE_SIZE         = 10000
 MAX_HISTORY_SIZE       = 200
 MAX_CONSECUTIVE_ERRORS = 5
 STREAM_FRESH_TTL       = 1200.0  # 20 phút
@@ -332,6 +332,31 @@ class GuildPlayer:
         if self.voice and (self.voice.is_playing() or self.voice.is_paused()):
             self.voice.stop()
         return target
+
+    def pick_track(self, index_1based: int) -> Song:
+        """Chọn bài thứ N phát ngay lập tức mà KHÔNG xóa các bài đứng trước nó trong queue."""
+        n = len(self.queue)
+        if not (1 <= index_1based <= n):
+            raise IndexError(f"Vị trí không hợp lệ (queue có {n} bài).")
+        target = self.queue.pop(index_1based - 1)
+        self.queue.insert(0, target)
+        self.skip_requested = True
+        if self.voice and (self.voice.is_playing() or self.voice.is_paused()):
+            self.voice.stop()
+        return target
+
+    def search_queue(self, keyword: str, limit: int = 15) -> list[tuple[int, Song]]:
+        """Tìm bài trong queue theo từ khóa (trả về list (vị_trí_1based, Song))."""
+        kw = keyword.strip().lower()
+        if not kw:
+            return []
+        matches: list[tuple[int, Song]] = []
+        for idx, song in enumerate(self.queue, 1):
+            if kw in song.title.lower() or kw in song.uploader.lower():
+                matches.append((idx, song))
+                if len(matches) >= limit:
+                    break
+        return matches
 
     def clear_queue(self) -> int:
         count = len(self.queue)

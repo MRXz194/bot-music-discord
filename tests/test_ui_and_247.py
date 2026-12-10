@@ -222,3 +222,85 @@ def test_real_ffmpeg_audio_source_with_seek_and_bassboost_filter():
                 audio_dir.rmdir()
             except Exception:
                 pass
+
+
+@pytest.mark.asyncio
+async def test_unlimited_playlist_stacking_shuffle_pick_and_dropdowns():
+    """
+    Kiểm tra kịch bản thực tế:
+    Load Playlist 1 (300 bài) + thêm 1 bài lẻ + load Playlist 2 (300 bài) -> đủ 601 bài không bị cắt.
+    Xáo bài, tìm bài (search_queue), chọn bài (pick_track) KHÔNG làm mất bài khác, và Dropdown hiển thị chuẩn.
+    """
+    bot_mod._states.clear()
+    loop = asyncio.get_running_loop()
+    guild = make_fake_guild(304, "BigQueueGuild")
+    vch = make_fake_voice_channel(404, "Big VC")
+    vc = FakeVoiceClient(vch)
+    guild.voice_client = vc
+    ch = make_fake_channel(504)
+    user = make_fake_member(33, "Listener", voice_channel=vch)
+
+    state = bot_mod.gs(guild)
+    state.voice = vc
+    state._loop_provider = lambda: loop
+
+    pl1 = [pl_engine.Song({"title": f"PL1-Track-{i}", "webpage_url": f"https://youtube.com/watch?v=p1_{i:08d}", "duration": 180, "source": "youtube"}, user) for i in range(1, 301)]
+    single = [pl_engine.Song({"title": "Special Single Song", "webpage_url": "https://youtube.com/watch?v=special1234", "duration": 210, "source": "youtube"}, user)]
+    pl2 = [pl_engine.Song({"title": f"PL2-Track-{i}", "webpage_url": f"https://youtube.com/watch?v=p2_{i:08d}", "duration": 190, "source": "youtube"}, user) for i in range(1, 301)]
+
+    a1, d1 = state.enqueue(pl1)
+    a2, d2 = state.enqueue(single)
+    a3, d3 = state.enqueue(pl2)
+    assert (a1, d1) == (300, 0)
+    assert (a2, d2) == (1, 0)
+    assert (a3, d3) == (300, 0)
+    assert len(state.queue) == 601
+
+    async def fake_resolve(*args, **kwargs):
+        return {"url": "https://cdn.example/stream.webm", "duration": 180, "http_headers": {}}
+
+    with patch("audio_source.resolve_stream_info", side_effect=fake_resolve), \
+         patch("audio_source.create_audio_source", side_effect=_dummy_pcm):
+        await state.advance(ch)
+        assert state.current.title == "PL1-Track-1"
+        assert len(state.queue) == 600
+
+        # Tìm bài lẻ đã thêm giữa 2 playlist
+        matches = state.search_queue("Special Single")
+        assert len(matches) == 1
+        pos, matched_song = matches[0]
+        assert matched_song.title == "Special Single Song"
+
+        # Chọn bài đó phát ngay bằng pick_track -> KHÔNG mất 599 bài còn lại!
+        picked = state.pick_track(pos)
+        assert picked.title == "Special Single Song"
+        await asyncio.sleep(0.05)
+        assert state.current.title == "Special Single Song"
+        assert len(state.queue) == 599  # Không xóa bất kỳ bài nào trước nó!
+
+        # Xáo trộn toàn bộ 599 bài còn lại
+        before_order = [s.title for s in state.queue[:20]]
+        assert state.shuffle() is True
+        after_order = [s.title for s in state.queue[:20]]
+        assert len(state.queue) == 599
+        assert before_order != after_order
+
+        # Kiểm tra QueueView có dropdown chọn bài (10 options/trang) & nút nhảy trang bật
+        qv = bot_mod.QueueView(state, page=2)
+        assert qv._pick_select is not None
+        assert len(qv._pick_select.options) == 10
+        assert qv.btn_page.disabled is False
+
+        # Kiểm tra PlaylistDetailView có dropdown chọn 1 bài
+        pl_data = {
+            "name": "mega",
+            "owner_id": user.id,
+            "owner_name": "Listener",
+            "updated_at": "2026-12-11",
+            "tracks": [{"title": f"T{i}", "webpage_url": f"https://youtu.be/t{i}", "duration": 120, "source": "youtube"} for i in range(25)],
+        }
+        pv = bot_mod.PlaylistDetailView(pl_data, user)
+        assert pv._pick_select is not None
+        assert len(pv._pick_select.options) == 10
+
+    bot_mod._states.clear()
