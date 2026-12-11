@@ -111,7 +111,12 @@ def test_drive_confirm_param_extraction_and_path_traversal_guard():
 
 def test_youtube_mix_detection_and_unavailable_filtering_and_cache():
     assert audio_source.is_youtube_mix_watch_url("https://www.youtube.com/watch?v=abc12345678&list=RDabc12345678")
+    assert audio_source.is_youtube_mix_watch_url("https://www.youtube.com/watch?v=abc12345678&list=RDMMabc123")
+    assert audio_source.is_youtube_mix_watch_url("https://www.youtube.com/watch?v=abc12345678&list=LM")
     assert not audio_source.is_youtube_mix_watch_url("https://www.youtube.com/playlist?list=PL123456")
+    assert not audio_source.is_youtube_mix_watch_url("https://www.youtube.com/watch?v=abc12345678&list=RDCLAK5uy_kset8DisdE7LSD4TNjEVvrKRTmG7a56sY")
+    # Regression guard: do NOT force IPv4 source_address (causes 403 on IPv6 hosts)
+    assert "source_address" not in audio_source.YTDL_BASE_OPTS
 
     assert audio_source.normalize_entry({"title": "[Private video]", "id": "abc12345678"}) is None
     assert audio_source.normalize_entry({"title": "[Deleted video]", "id": "abc12345678"}) is None
@@ -129,6 +134,53 @@ def test_youtube_mix_detection_and_unavailable_filtering_and_cache():
     assert cache.get("k2") is None
     cache.invalidate("k1")
     assert cache.get("k1") is None
+
+
+@pytest.mark.asyncio
+async def test_mix_limit_picker_view_buttons_and_author_guard():
+    author = MagicMock()
+    author.id = 1001
+    stranger = MagicMock()
+    stranger.id = 9999
+
+    picked = []
+
+    async def on_pick(max_items, noplaylist, label):
+        picked.append((max_items, noplaylist, label))
+
+    view = bot_mod.MixLimitPickerView(author, on_pick)
+    assert len(view.children) == 5
+
+    # Stranger cannot click
+    inter_bad = MagicMock()
+    inter_bad.user = stranger
+    inter_bad.response = MagicMock()
+    inter_bad.response.send_message = AsyncMock()
+    await view.btn_25.callback(inter_bad)
+    inter_bad.response.send_message.assert_awaited_once()
+    assert picked == []
+
+    # Author clicks "25 bài"
+    inter_ok = MagicMock()
+    inter_ok.user = author
+    inter_ok.response = MagicMock()
+    inter_ok.response.defer = AsyncMock()
+    inter_ok.message = MagicMock()
+    inter_ok.message.edit = AsyncMock()
+    await view.btn_25.callback(inter_ok)
+    assert picked == [(25, False, "25 bài đầu")]
+
+    # Author clicks "Chỉ bài này (1)" on a fresh view
+    picked.clear()
+    view_single = bot_mod.MixLimitPickerView(author, on_pick)
+    await view_single.btn_single.callback(inter_ok)
+    assert picked == [(None, True, "chỉ bài hiện tại (1 bài)")]
+
+    # Author clicks "∞ Lấy tất cả" on a fresh view
+    picked.clear()
+    view_all = bot_mod.MixLimitPickerView(author, on_pick)
+    await view_all.btn_all.callback(inter_ok)
+    assert picked == [(None, False, "toàn bộ Mix")]
 
 
 @pytest.mark.asyncio

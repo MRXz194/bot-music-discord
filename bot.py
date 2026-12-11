@@ -730,17 +730,18 @@ class QueuePickDropdown(discord.ui.Select):
             return
         idx = int(self.values[0])
         state = self.parent_view.state
+        await interaction.response.defer()
         try:
             picked = state.pick_track(idx)
         except IndexError as exc:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B),
                 ephemeral=True,
             )
         if not state.playing() and not state.paused():
             await state.advance(interaction.channel)
         self.parent_view._update_buttons()
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             embed=self.parent_view.build_embed(),
             view=self.parent_view,
         )
@@ -840,16 +841,17 @@ class QueueSearchPickView(discord.ui.View):
             if not await _require_same_voice_inter(interaction):
                 return
             pos = int(sel.values[0])
+            await interaction.response.defer()
             try:
                 picked = self.state.pick_track(pos)
             except IndexError as exc:
-                return await interaction.response.send_message(
+                return await interaction.followup.send(
                     embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B),
                     ephemeral=True,
                 )
             if not self.state.playing() and not self.state.paused():
                 await self.state.advance(interaction.channel)
-            await interaction.response.edit_message(
+            await interaction.edit_original_response(
                 embed=discord.Embed(
                     description=f"🎯 Đang phát ngay: **{picked.title[:65]}** *(giữ nguyên queue còn lại)*",
                     color=0x1DB954,
@@ -1369,7 +1371,12 @@ async def _load_playlist_to_queue(ctx_or_interaction, pl_data: dict, shuffle: bo
         await state.sync_now_playing_msg()
 
 
-async def _resolve_input_tracks(ctx, query: str) -> tuple[list[dict], int, list[str]]:
+async def _resolve_input_tracks(
+    ctx,
+    query: str,
+    max_playlist_items: Optional[int] = None,
+    noplaylist: bool = False,
+) -> tuple[list[dict], int, list[str]]:
     """
     Giải quyết đầu vào từ attachments, Google Drive link, hoặc YouTube/SoundCloud URL/tên bài.
     Trả về (tracks, skipped_unavailable, warnings).
@@ -1408,11 +1415,110 @@ async def _resolve_input_tracks(ctx, query: str) -> tuple[list[dict], int, list[
 
     # 3. YouTube / SoundCloud / URL / search query
     try:
-        entries, skipped = await audio_source.fetch_entries(query)
+        entries, skipped = await audio_source.fetch_entries(
+            query,
+            max_playlist_items=max_playlist_items,
+            noplaylist=noplaylist,
+        )
     except TimeoutError as exc:
         raise commands.CommandError(str(exc)) from exc
     tracks.extend(entries)
     return tracks, skipped, warnings
+
+
+class MixLimitPickerView(discord.ui.View):
+    """Bảng chọn nhanh số lượng bài khi người dùng dán link YouTube Mix (list=RD... / LM)."""
+
+    def __init__(self, author, on_pick):
+        super().__init__(timeout=45.0)
+        self.author = author
+        self.on_pick = on_pick
+        self.chosen = False
+        self.message: Optional[discord.Message] = None
+
+    async def _handle_pick(
+        self,
+        interaction: discord.Interaction,
+        max_playlist_items: Optional[int],
+        noplaylist: bool,
+        label: str,
+    ):
+        if interaction.user.id != self.author.id:
+            return await interaction.response.send_message(
+                "❌ Chỉ người gửi lệnh mới có thể chọn số lượng bài.", ephemeral=True
+            )
+        if self.chosen:
+            return await interaction.response.send_message(
+                "⏳ Đang xử lý lựa chọn trước đó…", ephemeral=True
+            )
+
+        self.chosen = True
+        self.stop()
+        await interaction.response.defer()
+
+        target_msg = self.message or interaction.message
+        if target_msg:
+            try:
+                await target_msg.edit(
+                    embed=discord.Embed(
+                        description=f"⏳ Đang tải **{label}** từ YouTube Mix…",
+                        color=0x1DB954,
+                    ),
+                    view=None,
+                )
+            except discord.HTTPException:
+                pass
+
+        await self.on_pick(max_playlist_items, noplaylist, label)
+
+    async def on_timeout(self):
+        if self.chosen or not self.message:
+            return
+        try:
+            await self.message.edit(
+                embed=discord.Embed(
+                    description="⏰ Hết thời gian chọn số lượng bài cho YouTube Mix. Hãy gửi lại lệnh nếu cần.",
+                    color=0x95A5A6,
+                ),
+                view=None,
+            )
+        except discord.HTTPException:
+            pass
+
+    @discord.ui.button(label="Chỉ bài này (1)", emoji="🎵", style=discord.ButtonStyle.primary, row=0)
+    async def btn_single(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._handle_pick(interaction, None, True, "chỉ bài hiện tại (1 bài)")
+
+    @discord.ui.button(label="25 bài", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_25(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._handle_pick(interaction, 25, False, "25 bài đầu")
+
+    @discord.ui.button(label="50 bài", style=discord.ButtonStyle.success, row=0)
+    async def btn_50(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._handle_pick(interaction, 50, False, "50 bài đầu")
+
+    @discord.ui.button(label="100 bài", style=discord.ButtonStyle.secondary, row=0)
+    async def btn_100(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._handle_pick(interaction, 100, False, "100 bài đầu")
+
+    @discord.ui.button(label="∞ Lấy tất cả", style=discord.ButtonStyle.danger, row=0)
+    async def btn_all(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await self._handle_pick(interaction, None, False, "toàn bộ Mix")
+
+
+def _build_mix_picker_embed() -> discord.Embed:
+    e = discord.Embed(
+        title="📻 Phát hiện YouTube Mix (tự động sinh bài)",
+        description=(
+            "Link này là **YouTube Mix** tự động sinh hàng trăm bài — bạn muốn lấy bao nhiêu bài?\n\n"
+            "• **🎵 Chỉ bài này (1)**: chỉ phát đúng bài hiện tại\n"
+            "• **25 / 50 / 100 bài**: quét nhanh đúng số lượng bạn chọn\n"
+            "• **∞ Lấy tất cả**: quét toàn bộ Mix (có thể mất 15–45 giây)"
+        ),
+        color=0xF59E0B,
+    )
+    e.set_footer(text="Chọn trong vòng 45 giây • Playlist thật (list=PL...) luôn tự động tải 100%.")
+    return e
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1442,31 +1548,39 @@ async def cmd_search(ctx, *, query: str):
     ), view=view)
 
 
-async def _handle_play(ctx, query: str, play_next: bool = False):
-    if not query and not ctx.message.attachments:
-        raise commands.CommandError("❌ Hãy nhập tên bài, URL, Google Drive link hoặc đính kèm file nhạc!")
-
-    await ensure_voice(ctx.guild, ctx.author)
-    label = query or f"{len(ctx.message.attachments)} file đính kèm"
-    msg = await ctx.send(embed=discord.Embed(description=f"🔍 Đang xử lý: `{label}`…", color=0x1DB954))
-
+async def _finish_play(
+    ctx,
+    msg: discord.Message,
+    query: str,
+    play_next: bool = False,
+    max_playlist_items: Optional[int] = None,
+    noplaylist: bool = False,
+):
     try:
-        tracks, skipped, warnings = await _resolve_input_tracks(ctx, query)
+        tracks, skipped, warnings = await _resolve_input_tracks(
+            ctx,
+            query,
+            max_playlist_items=max_playlist_items,
+            noplaylist=noplaylist,
+        )
     except commands.CommandError as e:
-        return await msg.edit(embed=discord.Embed(description=str(e), color=0xFF6B6B))
+        return await msg.edit(embed=discord.Embed(description=str(e), color=0xFF6B6B), view=None)
 
     if not tracks:
         err_detail = "\n".join(warnings) if warnings else "❌ Không tìm thấy kết quả hợp lệ."
-        return await msg.edit(embed=discord.Embed(description=err_detail, color=0xFF6B6B))
+        return await msg.edit(embed=discord.Embed(description=err_detail, color=0xFF6B6B), view=None)
 
     state = gs(ctx.guild)
     songs = [Song(t, ctx.author) for t in tracks]
     added, dropped = state.enqueue(songs, play_next=play_next)
 
     if added == 0:
-        return await msg.edit(embed=discord.Embed(
-            description=f"❌ Queue đã đầy ({pl_engine.MAX_QUEUE_SIZE} bài)!", color=0xFF6B6B
-        ))
+        return await msg.edit(
+            embed=discord.Embed(
+                description=f"❌ Queue đã đầy ({pl_engine.MAX_QUEUE_SIZE} bài)!", color=0xFF6B6B
+            ),
+            view=None,
+        )
 
     prefix_txt = "⏫ Đã thêm vào **đầu queue**" if play_next else "✅ Đã thêm"
     if added == 1:
@@ -1493,11 +1607,42 @@ async def _handle_play(ctx, query: str, play_next: bool = False):
     if notes:
         e.set_footer(text=" | ".join(notes)[:2048])
 
-    await msg.edit(embed=e)
+    await msg.edit(embed=e, view=None)
     if not state.playing() and not state.paused():
         await state.advance(ctx.channel)
     else:
         await state.sync_now_playing_msg()
+
+
+async def _handle_play(ctx, query: str, play_next: bool = False):
+    if not query and not ctx.message.attachments:
+        raise commands.CommandError("❌ Hãy nhập tên bài, URL, Google Drive link hoặc đính kèm file nhạc!")
+
+    await ensure_voice(ctx.guild, ctx.author)
+
+    # Link YouTube Mix tự sinh (list=RD... / list=LM) -> hiện bảng chọn 1 bấm
+    if query and not ctx.message.attachments and audio_source.is_youtube_mix_watch_url(query):
+        msg_holder: dict[str, Optional[discord.Message]] = {"msg": None}
+
+        async def _on_mix_pick(max_items: Optional[int], noplaylist: bool, _label: str):
+            await _finish_play(
+                ctx,
+                msg_holder["msg"],
+                query,
+                play_next=play_next,
+                max_playlist_items=max_items,
+                noplaylist=noplaylist,
+            )
+
+        view = MixLimitPickerView(ctx.author, _on_mix_pick)
+        msg = await ctx.send(embed=_build_mix_picker_embed(), view=view)
+        msg_holder["msg"] = msg
+        view.message = msg
+        return
+
+    label = query or f"{len(ctx.message.attachments)} file đính kèm"
+    msg = await ctx.send(embed=discord.Embed(description=f"🔍 Đang xử lý: `{label}`…", color=0x1DB954))
+    await _finish_play(ctx, msg, query, play_next=play_next)
 
 
 @bot.command(name="play", aliases=["p"])
@@ -1762,6 +1907,7 @@ async def cmd_np(ctx):
     embed = state.build_now_playing_embed()
     if embed is None:
         return await ctx.send(embed=discord.Embed(description="❌ Không có bài nào đang phát.", color=0xFF6B6B))
+    await state._disable_old_now_playing()
     view = PlayerView.from_state(state)
     msg = await ctx.send(embed=embed, view=view)
     state.now_playing_msg = msg
@@ -1838,6 +1984,7 @@ async def cmd_remove(ctx, *, arg: str):
             removed = state.remove_range(s, e_)
         except IndexError as exc:
             return await ctx.send(embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B))
+        await state.sync_now_playing_msg()
         await ctx.send(embed=discord.Embed(
             description=f"🗑️ Đã xóa **{len(removed)} bài** (#{min(s, e_)}–#{max(s, e_)}).",
             color=0xFF6B6B,
@@ -1853,6 +2000,7 @@ async def cmd_remove(ctx, *, arg: str):
             removed = state.remove_track(index)
         except IndexError as exc:
             return await ctx.send(embed=discord.Embed(description=f"❌ {exc}", color=0xFF6B6B))
+        await state.sync_now_playing_msg()
         await ctx.send(embed=discord.Embed(description=f"🗑️ Đã xóa: **{removed.title}**", color=0xFF6B6B))
 
 
@@ -2171,30 +2319,27 @@ async def pl_view(ctx, name: str, target: discord.Member = None):
     await ctx.send(embed=view.build_embed(), view=view)
 
 
-@cmd_playlist.command(name="add", aliases=["a"])
-@commands.cooldown(1, 3, commands.BucketType.user)
-async def pl_add(ctx, name: str, *, query: str = ""):
-    """Thêm bài vào playlist (YouTube/SoundCloud/Google Drive/1 hoặc nhiều file upload)."""
+async def _finish_pl_add(
+    ctx,
+    msg: discord.Message,
+    name: str,
+    query: str,
+    max_playlist_items: Optional[int] = None,
+    noplaylist: bool = False,
+):
     try:
-        await asyncio.to_thread(pm.get_playlist, ctx.author.id, name)
-    except pm.PlaylistError as err:
-        return await ctx.send(embed=discord.Embed(description=str(err), color=0xFF6B6B))
-
-    if not query and not ctx.message.attachments:
-        return await ctx.send(embed=discord.Embed(
-            description="❌ Hãy cung cấp URL, tên bài hoặc đính kèm file nhạc.", color=0xFF6B6B
-        ))
-
-    msg = await ctx.send(embed=discord.Embed(description="⏳ Đang xử lý…", color=0x5865F2))
-
-    try:
-        tracks, skipped, warnings = await _resolve_input_tracks(ctx, query)
+        tracks, skipped, warnings = await _resolve_input_tracks(
+            ctx,
+            query,
+            max_playlist_items=max_playlist_items,
+            noplaylist=noplaylist,
+        )
     except commands.CommandError as err:
-        return await msg.edit(embed=discord.Embed(description=str(err), color=0xFF6B6B))
+        return await msg.edit(embed=discord.Embed(description=str(err), color=0xFF6B6B), view=None)
 
     if not tracks:
         err_txt = "\n".join(warnings) if warnings else "❌ Không tìm thấy bài hát hợp lệ."
-        return await msg.edit(embed=discord.Embed(description=err_txt, color=0xFF6B6B))
+        return await msg.edit(embed=discord.Embed(description=err_txt, color=0xFF6B6B), view=None)
 
     updated = await asyncio.to_thread(pm.add_tracks, ctx.author.id, name, tracks)
     if len(tracks) == 1:
@@ -2220,7 +2365,44 @@ async def pl_add(ctx, name: str, *, query: str = ""):
     if notes:
         e.set_footer(text=" | ".join(notes)[:2048])
 
-    await msg.edit(embed=e)
+    await msg.edit(embed=e, view=None)
+
+
+@cmd_playlist.command(name="add", aliases=["a"])
+@commands.cooldown(1, 3, commands.BucketType.user)
+async def pl_add(ctx, name: str, *, query: str = ""):
+    """Thêm bài vào playlist (YouTube/SoundCloud/Google Drive/1 hoặc nhiều file upload)."""
+    try:
+        await asyncio.to_thread(pm.get_playlist, ctx.author.id, name)
+    except pm.PlaylistError as err:
+        return await ctx.send(embed=discord.Embed(description=str(err), color=0xFF6B6B))
+
+    if not query and not ctx.message.attachments:
+        return await ctx.send(embed=discord.Embed(
+            description="❌ Hãy cung cấp URL, tên bài hoặc đính kèm file nhạc.", color=0xFF6B6B
+        ))
+
+    if query and not ctx.message.attachments and audio_source.is_youtube_mix_watch_url(query):
+        msg_holder: dict[str, Optional[discord.Message]] = {"msg": None}
+
+        async def _on_mix_pick(max_items: Optional[int], noplaylist: bool, _label: str):
+            await _finish_pl_add(
+                ctx,
+                msg_holder["msg"],
+                name,
+                query,
+                max_playlist_items=max_items,
+                noplaylist=noplaylist,
+            )
+
+        view = MixLimitPickerView(ctx.author, _on_mix_pick)
+        msg = await ctx.send(embed=_build_mix_picker_embed(), view=view)
+        msg_holder["msg"] = msg
+        view.message = msg
+        return
+
+    msg = await ctx.send(embed=discord.Embed(description="⏳ Đang xử lý…", color=0x5865F2))
+    await _finish_pl_add(ctx, msg, name, query)
 
 
 @cmd_playlist.command(name="remove", aliases=["rm"])

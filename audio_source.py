@@ -43,7 +43,6 @@ YTDL_BASE_OPTS: dict = {
     "quiet": True,
     "no_warnings": True,
     "default_search": "ytsearch",
-    "source_address": "0.0.0.0",
     "socket_timeout": 15,
     "retries": 3,
     "extract_flat": "in_playlist",
@@ -163,7 +162,10 @@ stream_cache = StreamCache(ttl_seconds=1500, max_size=500)
 # ─────────────────────────────────────────────────────────────
 
 def is_youtube_mix_watch_url(query: str) -> bool:
-    """Phát hiện YouTube Mix/Radio (watch?v=...&list=RD... hoặc list=LM...) để giới hạn số bài hợp lý thay vì chỉ lấy 1 bài."""
+    """
+    Phát hiện YouTube Auto-Mix / Radio (list=RD... trừ RDCLAK, hoặc list=LM) để hiện bảng chọn số bài.
+    Playlist thật (list=PL..., OLAK..., RDCLAK...) trả về False để load hết 100% không làm phiền user.
+    """
     if not query.startswith(("http://", "https://")):
         return False
     parsed = urlparse(query)
@@ -171,7 +173,10 @@ def is_youtube_mix_watch_url(query: str) -> bool:
         return False
     qs = parse_qs(parsed.query)
     lists = qs.get("list", [])
-    return any(lst.startswith(("RD", "LM")) for lst in lists)
+    return any(
+        (lst.startswith("RD") and not lst.startswith("RDCLAK")) or lst.startswith("LM")
+        for lst in lists
+    )
 
 
 def normalize_entry(entry: Optional[dict]) -> Optional[dict]:
@@ -214,16 +219,20 @@ def _pick_audio_url(data: dict) -> Optional[str]:
 #  FETCH & SEARCH
 # ─────────────────────────────────────────────────────────────
 
-async def fetch_entries(query: str, max_playlist_items: Optional[int] = None) -> tuple[list[dict], int]:
+async def fetch_entries(
+    query: str,
+    max_playlist_items: Optional[int] = None,
+    noplaylist: bool = False,
+) -> tuple[list[dict], int]:
     """
-    Tìm kiếm hoặc trích xuất toàn bộ URL/playlist (không giới hạn số bài).
+    Tìm kiếm hoặc trích xuất toàn bộ URL/playlist (không giới hạn số bài trừ khi truyền max_playlist_items).
     Trả về (danh_sách_bài_hợp_lệ, số_bài_lỗi_đã_bỏ_qua).
     """
     opts = copy.deepcopy(YTDL_BASE_OPTS)
     opts["ignoreerrors"] = True
-    opts["noplaylist"] = False
-    if max_playlist_items is not None:
-        opts["playlistend"] = max_playlist_items
+    opts["noplaylist"] = bool(noplaylist)
+    if max_playlist_items is not None and not noplaylist:
+        opts["playlistend"] = int(max_playlist_items)
 
     if not query.startswith(("http://", "https://")) and "soundcloud" in query.lower():
         opts["default_search"] = "scsearch"
@@ -469,10 +478,6 @@ def create_audio_source(
     ]
     if seek_flag:
         before_parts.insert(0, seek_flag.strip())
-    if http_headers and http_headers.get("User-Agent"):
-        safe_ua = str(http_headers["User-Agent"]).replace('"', "").replace("\r", "").replace("\n", "")
-        if safe_ua:
-            before_parts.insert(0, f'-headers "User-Agent: {safe_ua}\r\n"')
 
     ffmpeg_kwargs["before_options"] = " ".join(before_parts)
     ffmpeg_kwargs["options"] = options_str
