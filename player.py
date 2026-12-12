@@ -175,11 +175,13 @@ class GuildPlayer:
         loop_provider: Optional[Callable[[], asyncio.AbstractEventLoop]] = None,
         view_factory: Optional[Callable[["GuildPlayer"], discord.ui.View]] = None,
         idle_view_factory: Optional[Callable[["GuildPlayer"], discord.ui.View]] = None,
+        reconnect_callback: Optional[Callable[[discord.Guild, Optional[int]], Awaitable[Optional[discord.VoiceClient]]]] = None,
     ):
         self.guild = guild
         self._loop_provider = loop_provider
         self.view_factory = view_factory
         self.idle_view_factory = idle_view_factory
+        self.reconnect_callback = reconnect_callback
 
         self.queue: list[Song] = []
         self.played_history: list[Song] = []
@@ -214,6 +216,9 @@ class GuildPlayer:
         self.prefetch_task: Optional[asyncio.Task] = None
         self.disconnect_task: Optional[asyncio.Task] = None
         self.idle_leave_task: Optional[asyncio.Task] = None
+        self.reconnect_resume_task: Optional[asyncio.Task] = None
+        self.voice_wait_timeout: float = 5.0
+        self.reconnect_resume_timeout: float = 60.0
         self._advance_pending: bool = False
 
     def _get_event_loop(self) -> Optional[asyncio.AbstractEventLoop]:
@@ -269,6 +274,36 @@ class GuildPlayer:
         if self.idle_leave_task and not self.idle_leave_task.done():
             self.idle_leave_task.cancel()
         self.idle_leave_task = None
+
+    def _cancel_reconnect_resume(self) -> None:
+        if self.reconnect_resume_task and not self.reconnect_resume_task.done():
+            self.reconnect_resume_task.cancel()
+        self.reconnect_resume_task = None
+
+    def _preserve_interrupted_current(self) -> bool:
+        """
+        Nếu bài đang phát bị ngắt ngang do rớt voice (chưa phát gần hết),
+        đưa bài đó lại đầu queue kèm pending_seek để nối lại đúng đoạn vừa dừng.
+        """
+        if self.current is None or self.skip_requested:
+            return False
+        song = self.current
+        elapsed = self.elapsed_seconds()
+        self.current = None
+        if song.duration > 0 and elapsed >= max(0, song.duration - 4):
+            # Gần hết bài -> đưa vào lịch sử và để phát tiếp bài kế tiếp
+            self.played_history.append(song)
+            if len(self.played_history) > MAX_HISTORY_SIZE:
+                self.played_history.pop(0)
+            return False
+        requeued = song.clone_for_loop()
+        if requeued.webpage_url:
+            audio_source.stream_cache.invalidate(requeued.webpage_url)
+        if self.play_count > 0:
+            self.play_count -= 1
+        self.queue.insert(0, requeued)
+        self.pending_seek = max(0, elapsed - 2) if elapsed >= 3 else 0
+        return True
 
     def toggle_247(self) -> bool:
         self.always_24_7 = not self.always_24_7
@@ -484,6 +519,7 @@ class GuildPlayer:
         self.stopping = True
         self.playback_token += 1
         self._cancel_prefetch()
+        self._cancel_reconnect_resume()
         self.queue.clear()
         self.played_history.clear()
         self.current = None
@@ -612,22 +648,49 @@ class GuildPlayer:
             if vc_live and (vc_live.is_playing() or vc_live.is_paused()):
                 return
 
-            # Chờ voice reconnect tối đa 3 giây (đọc lại voice_client MỖI vòng lặp)
+            # Chờ voice reconnect (mặc định tối đa 5 giây, đọc lại voice_client MỖI vòng lặp)
             vc = None
-            for _ in range(6):
+            step = 0.5 if self.voice_wait_timeout >= 0.5 else max(0.05, float(self.voice_wait_timeout))
+            wait_steps = max(1, int(round(float(self.voice_wait_timeout) / step)))
+            for _ in range(wait_steps):
                 if self.stopping or self.manual_leave:
                     return
                 candidate = getattr(self.guild, "voice_client", None) or self.voice
                 if candidate and candidate.is_connected():
                     vc = candidate
                     break
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(step)
 
             if not vc or not vc.is_connected():
-                # Không xóa queue — giữ nguyên để user resume/play lại khi bot vào lại
+                if self.stopping or self.manual_leave:
+                    self.current = None
+                    return
+                self._preserve_interrupted_current()
+                # Thử tự dọn zombie VoiceClient & reconnect thẳng vào kênh voice cũ nếu queue vẫn còn bài
+                if (self.queue or self.current) and self.reconnect_callback is not None:
+                    vc_ref = getattr(self.guild, "voice_client", None) or self.voice
+                    channel_id = self.last_voice_channel_id or getattr(getattr(vc_ref, "channel", None), "id", None)
+                    if channel_id:
+                        try:
+                            reconnected = await self.reconnect_callback(self.guild, channel_id)
+                            if reconnected and reconnected.is_connected():
+                                vc = reconnected
+                        except Exception as exc:
+                            log.warning("[Guild %s] Auto-reconnect callback failed: %s", getattr(self.guild, "id", "?"), exc)
+
+            if not vc or not vc.is_connected():
+                # Không xóa queue — đặt watcher chờ voice nối lại rồi tự phát tiếp
                 self.current = None
+                if (
+                    self.queue
+                    and not self.stopping
+                    and not self.manual_leave
+                    and (self.always_24_7 or self.disconnect_task is not None)
+                ):
+                    self._schedule_reconnect_resume(ch)
                 return
 
+            self._cancel_reconnect_resume()
             self.voice = vc
             self._cancel_prefetch()
 
@@ -844,12 +907,77 @@ class GuildPlayer:
                     self.prefetch_task = loop.create_task(self._prefetch_next(my_token))
                 return
 
+    def _schedule_reconnect_resume(self, ch) -> None:
+        self._cancel_reconnect_resume()
+        loop = self._get_event_loop()
+        if loop is None or loop.is_closed():
+            return
+
+        async def _worker():
+            try:
+                deadline = time.monotonic() + max(2.0, float(self.reconnect_resume_timeout))
+                interval = min(2.0, max(0.1, float(self.reconnect_resume_timeout) / 5.0))
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(interval)
+                    if self.stopping or self.manual_leave or not self.queue:
+                        return
+                    if self.playing() or self.paused():
+                        return
+
+                    candidate = getattr(self.guild, "voice_client", None) or self.voice
+                    if candidate and candidate.is_connected():
+                        self.voice = candidate
+                        log.info(
+                            "[Guild %s] Voice reconnected — auto-resuming queue (%d tracks).",
+                            getattr(self.guild, "id", "?"),
+                            len(self.queue),
+                        )
+                        await self.advance(ch or self.text_channel)
+                        return
+
+                    if self.reconnect_callback is not None and self.last_voice_channel_id and self.disconnect_task is None:
+                        try:
+                            reconnected = await self.reconnect_callback(self.guild, self.last_voice_channel_id)
+                            if reconnected and reconnected.is_connected():
+                                self.voice = reconnected
+                                log.info(
+                                    "[Guild %s] Force-reconnected voice — auto-resuming queue (%d tracks).",
+                                    getattr(self.guild, "id", "?"),
+                                    len(self.queue),
+                                )
+                                await self.advance(ch or self.text_channel)
+                                return
+                        except Exception as exc:
+                            log.debug("[Guild %s] Reconnect watcher retry failed: %s", getattr(self.guild, "id", "?"), exc)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self.reconnect_resume_task = None
+
+        self.reconnect_resume_task = loop.create_task(_worker())
+
     async def _on_track_end(self, my_token: int, err) -> None:
         if my_token != self.playback_token or self.stopping:
             return
 
         if err:
             log.warning("[Guild %s] Player after callback error: %s", getattr(self.guild, "id", "?"), err)
+
+        vc_live = getattr(self.guild, "voice_client", None) or self.voice
+        voice_lost = not vc_live or not vc_live.is_connected()
+
+        if voice_lost and not self.skip_requested and self.current is not None:
+            interrupted_title = self.current.title
+            preserved = self._preserve_interrupted_current()
+            log.warning(
+                "[Guild %s] Voice disconnected mid-track '%s' (preserved=%s, pending_seek=%ds) — waiting for reconnect.",
+                getattr(self.guild, "id", "?"),
+                interrupted_title[:50],
+                preserved,
+                self.pending_seek,
+            )
+            await self.advance(self.text_channel)
+            return
 
         # Phát hiện stream chết sớm (<3s cho bài dài >=15s) để tự refresh URL & thử lại 1 lần
         if (

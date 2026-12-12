@@ -8,9 +8,10 @@ import player as pl_engine
 from tests.conftest import FakeVoiceClient, make_fake_channel, make_fake_guild, make_fake_member, make_fake_voice_channel
 
 
-def _dummy_pcm(stream_url, source, volume, http_headers=None, ffmpeg_exe=None):
+def _dummy_pcm(stream_url, source, volume, http_headers=None, ffmpeg_exe=None, **kwargs):
     src = MagicMock()
     src.volume = volume
+    src.kwargs = kwargs
     return src
 
 
@@ -324,3 +325,108 @@ async def test_voice_reconnect_grace_preserves_queue_while_permanent_disconnect_
         assert gp.voice is None
 
     bot_mod._states.clear()
+
+
+@pytest.mark.asyncio
+async def test_voice_websocket_drop_mid_song_auto_reconnects_and_resumes_from_seek():
+    """Giả lập lỗi 1006 rớt Voice WebSocket giữa bài -> tự reconnect, tua lại đúng đoạn đang nghe & phát tiếp queue."""
+    loop = asyncio.get_running_loop()
+    guild = make_fake_guild(89)
+    ch = make_fake_channel(19)
+    vch = make_fake_voice_channel(98)
+    vc = FakeVoiceClient(vch)
+    guild.voice_client = vc
+
+    reconnect_calls = 0
+    fresh_vc = FakeVoiceClient(vch)
+
+    async def fake_reconnect(g, chan_id):
+        nonlocal reconnect_calls
+        reconnect_calls += 1
+        g.voice_client = fresh_vc
+        return fresh_vc
+
+    gp = pl_engine.GuildPlayer(guild, loop_provider=lambda: loop, reconnect_callback=fake_reconnect)
+    gp.voice = vc
+    gp.last_voice_channel_id = vch.id
+    gp.voice_wait_timeout = 0.2
+    gp.reconnect_resume_timeout = 1.0
+
+    songs = _make_songs(3, "Res")
+    songs[0].duration = 300
+    gp.enqueue(songs)
+
+    seen_calls = []
+
+    def capture_pcm(stream_url, source, volume, http_headers=None, ffmpeg_exe=None, **kwargs):
+        seen_calls.append((stream_url, kwargs))
+        return _dummy_pcm(stream_url, source, volume, http_headers, ffmpeg_exe, **kwargs)
+
+    async def fake_resolve(webpage_url, url="", source="url", force_refresh=False):
+        return {"url": f"https://cdn.example/{webpage_url}", "duration": 300, "http_headers": {}}
+
+    with patch("audio_source.resolve_stream_info", side_effect=fake_resolve), \
+         patch("audio_source.create_audio_source", side_effect=capture_pcm):
+        await gp.advance(ch)
+        assert gp.current.title == "Res-1"
+        assert len(gp.queue) == 2
+
+        # Đang nghe ở giây thứ 45 thì bị Voice WS 1006 -> vc mất kết nối và ffmpeg bị dừng
+        gp.started_at -= 45.0
+        vc._connected = False
+        vc._playing = False
+        vc._after(None)
+
+        await asyncio.sleep(0.45)
+        assert reconnect_calls >= 1
+        assert gp.current is not None
+        assert gp.current.title == "Res-1"
+        assert len(gp.queue) == 2
+        # Phải phát lại Res-1 với seek_seconds ~43s
+        assert seen_calls[-1][1].get("seek_seconds", 0) >= 40
+
+        # Cho hết Res-1 để kiểm tra queue vẫn chạy tiếp sang Res-2
+        gp.started_at -= 300.0
+        fresh_vc.finish_natural()
+        await asyncio.sleep(0.05)
+        assert gp.current.title == "Res-2"
+        await gp.stop_and_reset()
+
+
+@pytest.mark.asyncio
+async def test_voice_reconnect_watcher_resumes_when_voice_recovers_after_wait():
+    """Nếu reconnect_callback chưa nối được ngay nhưng vài giây sau Voice tự hồi lại -> watcher tự phát tiếp."""
+    loop = asyncio.get_running_loop()
+    guild = make_fake_guild(90)
+    ch = make_fake_channel(20)
+    vch = make_fake_voice_channel(97)
+    vc = FakeVoiceClient(vch)
+    vc._connected = False  # Đang reconnect chậm
+    guild.voice_client = vc
+
+    gp = pl_engine.GuildPlayer(guild, loop_provider=lambda: loop)
+    gp.voice = vc
+    gp.last_voice_channel_id = vch.id
+    gp.always_24_7 = True
+    gp.voice_wait_timeout = 0.2
+    gp.reconnect_resume_timeout = 2.0
+    gp.enqueue(_make_songs(2, "Watch"))
+
+    async def fake_resolve(webpage_url, url="", source="url", force_refresh=False):
+        return {"url": f"https://cdn.example/{webpage_url}", "duration": 200, "http_headers": {}}
+
+    with patch("audio_source.resolve_stream_info", side_effect=fake_resolve), \
+         patch("audio_source.create_audio_source", side_effect=_dummy_pcm):
+        await gp.advance(ch)
+        assert gp.current is None  # Chưa phát được vì voice chưa kết nối
+        assert gp.reconnect_resume_task is not None
+        assert len(gp.queue) == 2  # Queue giữ nguyên
+
+        # Giả sử sau 0.5s Discord voice handshake xong
+        await asyncio.sleep(0.3)
+        vc._connected = True
+        await asyncio.sleep(0.6)
+        assert gp.current is not None
+        assert gp.current.title == "Watch-1"
+        assert len(gp.queue) == 1
+        await gp.stop_and_reset()

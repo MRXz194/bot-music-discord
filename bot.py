@@ -63,8 +63,51 @@ def gs(guild: discord.Guild) -> GuildPlayer:
             loop_provider=lambda: bot.loop,
             view_factory=lambda st: PlayerView.from_state(st),
             idle_view_factory=lambda st: Idle247View(),
+            reconnect_callback=reconnect_guild_voice,
         )
     return _states[guild.id]
+
+
+async def reconnect_guild_voice(guild: discord.Guild, channel_id: Optional[int]) -> Optional[discord.VoiceClient]:
+    """Dọn VoiceClient bị kẹt (zombie) và kết nối lại vào kênh voice cũ khi bị rớt giữa chừng."""
+    state = gs(guild)
+    if state.stopping or state.manual_leave or not channel_id:
+        return None
+    target = guild.get_channel(channel_id)
+    if not isinstance(target, (discord.VoiceChannel, discord.StageChannel)):
+        return None
+    bot_member = getattr(guild, "me", None)
+    if bot_member is not None:
+        perms = target.permissions_for(bot_member)
+        if not (perms.view_channel and perms.connect and perms.speak):
+            return None
+
+    try:
+        async with state.voice_lock:
+            if state.stopping or state.manual_leave:
+                return None
+            vc = guild.voice_client
+            if vc is not None and vc.is_connected():
+                state.voice = vc
+                return vc
+            if vc is not None:
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
+            reconnected = await target.connect(timeout=25.0, reconnect=True, self_deaf=True)
+            state.voice = reconnected
+            if isinstance(target, discord.StageChannel):
+                try:
+                    await guild.me.edit(suppress=False)
+                except Exception:
+                    pass
+            log.info("[Voice] Auto-reconnected to %s (%s)", target.name, guild.id)
+            return reconnected
+    except Exception as exc:
+        log.warning("[Voice] Auto-reconnect failed for guild %s: %s", guild.id, exc)
+        return None
 
 
 # ─────────────────────────────────────────────────────────────
@@ -163,7 +206,7 @@ async def ensure_voice(guild: discord.Guild, member: discord.Member) -> discord.
                 await asyncio.sleep(0.5)
 
         try:
-            state.voice = await target.connect(timeout=15.0, reconnect=True, self_deaf=True)
+            state.voice = await target.connect(timeout=25.0, reconnect=True, self_deaf=True)
             if isinstance(target, discord.StageChannel):
                 try:
                     await guild.me.edit(suppress=False)
@@ -2117,6 +2160,7 @@ async def cmd_leave(ctx):
         state.manual_leave = True
         state._cancel_idle_leave()
         state._cancel_disconnect_grace()
+        state._cancel_reconnect_resume()
         await state.stop_and_reset()
         await vc.disconnect(force=True)
         state.voice = None
@@ -2568,6 +2612,7 @@ async def on_guild_remove(guild: discord.Guild):
     if state is not None:
         state._cancel_disconnect_grace()
         state._cancel_idle_leave()
+        state._cancel_reconnect_resume()
         await state.stop_and_reset()
 
 
